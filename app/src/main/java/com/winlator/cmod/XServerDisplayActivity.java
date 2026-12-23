@@ -1254,9 +1254,7 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
         }
 
         WineStartMenuCreator.create(this, container);
-        WineUtils.createDosdevicesSymlinks(container);
-        PcvrRuntime.apply(this, container, true, PcvrRuntime.isDirectTransport(shortcut),
-                PcvrRuntime.getControllerProfile(shortcut));
+        PcvrRuntime.configure(container, shortcut);
 
         if (shortcut != null)
             startupSelection = shortcut.getExtra("startupSelection", String.valueOf(container.getStartupSelection()));

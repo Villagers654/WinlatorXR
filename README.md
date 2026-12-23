@@ -30,10 +30,11 @@ processes have the same Android UID. Only launch trusted games.
    The CMake install already includes the host-aware `libwine_loader.so`.
    Keep native library extraction enabled and preserve the rest of the
    Proton tree, including both Windows architectures and the NLS tables.
-4. Call `EmbeddedRuntime.prepare` on a worker thread. It streams the signed
+4. Call `EmbeddedRuntime.prepare` on a worker thread. Its callback receives the percentage of
+   the bundled archives read and returns false to cancel. Package the signed
    `runtime/imagefs.tzst` and the three `runtime/contents/` archives for
-   Proton 11 ARM64EC, OXRWXR and OpenComposite. Supply the prefix as
-   `runtime/prefix.tzst` with only the C drive mapping. The initial setup
+   Proton 11 ARM64EC, OXRWXR and OpenComposite without ZIP recompression. Supply the prefix as
+   uncompressed `runtime/prefix.tzst` with only the C drive mapping. The initial setup
    shares unchanged Wine libraries through relative symbolic links, with
    a copy fallback on filesystems that cannot create them. It returns the
    private C drive. A separate private D mapping holds OXRWXR settings.

@@ -144,7 +144,11 @@ public class XrRenderer extends GLRenderer {
             int cpuLevel = activity.getCpuLevel();
             int gpuLevel = activity.getGpuLevel();
             int refresh = activity.getRefreshRate();
-            activity.init(width, height, refresh, cpuLevel, gpuLevel);
+            int result = activity.init(width, height, refresh, cpuLevel, gpuLevel);
+            if (result != 0) {
+                activity.startupFailed(result);
+                return;
+            }
             // The headset's eye size is only known now; the runtime reads it at the game's xrCreateInstance
             activity.updateRecommendedEyeSize();
             try {

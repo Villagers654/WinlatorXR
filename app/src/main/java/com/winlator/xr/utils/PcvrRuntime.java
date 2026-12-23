@@ -19,7 +19,6 @@
 package com.winlator.xr.utils;
 
 import android.content.Context;
-import android.util.Log;
 
 import com.winlator.cmod.container.Container;
 import com.winlator.cmod.container.Shortcut;
@@ -31,14 +30,11 @@ import com.winlator.cmod.core.WineRegistryEditor;
 import com.winlator.cmod.xenvironment.ImageFs;
 
 import java.io.File;
-import java.util.List;
+import java.io.IOException;
+import java.nio.file.Files;
 import java.util.Locale;
 
-/**
- * Installs and registers the bundled OXRWXR (OpenXR) and OpenComposite (OpenVR) runtimes for
- * shortcuts with the PC VR option. Launching another shortcut in the container undoes the
- * registration, but only when it was made here.
- */
+/** The host's private prefix uses OpenXR and OpenComposite for every game. */
 public final class PcvrRuntime {
 
     public static final String EXTRA_KEY = "pcvrRuntime";
@@ -61,7 +57,6 @@ public final class PcvrRuntime {
     /** In the order of the pcvr_controller_entries array. */
     public static final String[] CONTROLLER_PROFILES = {"", "/valve/index_controller", "/oculus/touch_controller", "/htc/vive_controller", "/microsoft/motion_controller"};
 
-    private static final String TAG = "PcvrRuntime";
     private static final String ASSET_DIR = "pcvr";
     private static final String OPENXR_KEY = "Software\\Khronos\\OpenXR\\1";
     private static final String ACTIVE_RUNTIME = "ActiveRuntime";
@@ -69,9 +64,6 @@ public final class PcvrRuntime {
     private static final String OPENXR_KEY_32 = "Software\\Wow6432Node\\Khronos\\OpenXR\\1";
     private static final String RUNTIME_JSON_32 = "C:\\oxrwxr\\openxr_simulator32.json";
     private static final String VRPATH = "{\n  \"runtime\": [\n    \"C:\\\\OpenComposite\\\\Runtime\"\n  ]\n}\n";
-    private static final String STATE_FILE = ".winlatorxr_pcvr_state";
-    private static final String VERSION_FILE = ".winlatorxr_payload_version";
-    private static final String BACKUP_SUFFIX = ".winlatorxr-backup";
     private static final String CONF_FILE = "Winlator/oxrwxr/conf.txt";
     private static final String CONF_DIRECT = "direct_transport";
     private static final String CONF_CONTROLLER = "controller_profile";
@@ -174,80 +166,38 @@ public final class PcvrRuntime {
         return shortcut != null ? shortcut.getExtra(CONTROLLER_KEY, "") : "";
     }
 
-    public static void apply(Context context, Container container, boolean enabled, boolean directTransport, String controllerProfile) {
-        active = enabled;
-        try {
-            File driveC = new File(container.getRootDir(), ".wine/drive_c");
-            if (enabled) {
-                enable(context, container, driveC);
-                writeConf(container, directTransport, controllerProfile);
-            } else if (new File(driveC, "oxrwxr/" + STATE_FILE).isFile()) {
-                disable(container, driveC);
-            }
-        } catch (Exception e) {
-            Log.e(TAG, "Failed to update the PC VR runtime setup", e);
+    // Run on the host's setup worker, before starting the headset activity.
+    public static void prepare(Context context, File driveC) throws IOException {
+        File registry = new File(driveC.getParentFile(), "system.reg");
+        if (!registry.isFile() || registry.length() == 0) throw new IOException("Missing Wine registry");
+        try (WineRegistryEditor editor = new WineRegistryEditor(registry)) {
+            if (!RUNTIME_JSON.equals(editor.getStringValue(OPENXR_KEY, ACTIVE_RUNTIME, "")))
+                editor.setStringValue(OPENXR_KEY, ACTIVE_RUNTIME, RUNTIME_JSON);
+            if (!RUNTIME_JSON_32.equals(editor.getStringValue(OPENXR_KEY_32, ACTIVE_RUNTIME, "")))
+                editor.setStringValue(OPENXR_KEY_32, ACTIVE_RUNTIME, RUNTIME_JSON_32);
         }
+        File vrpath = new File(driveC, "users/" + ImageFs.USER + "/AppData/Local/openvr/openvrpaths.vrpath");
+        Files.createDirectories(vrpath.toPath().getParent());
+        writeIfChanged(vrpath, VRPATH);
+        for (String suffix : new String[]{"", "32"}) {
+            File json = new File(driveC, "oxrwxr/openxr_simulator" + suffix + ".json");
+            writeIfChanged(json, "{\n  \"file_format_version\": \"1.0.0\",\n  \"runtime\": {\n" +
+                    "    \"library_path\": \"C:/oxrwxr/openxr_wxr" + suffix + ".dll\"\n  }\n}\n");
+        }
+        File ini = new File(driveC, "OpenComposite/Runtime/bin/opencomposite.ini");
+        if (ini.length() == 0)
+            writeIfChanged(ini, FileUtils.readString(context, ASSET_DIR + "/opencomposite/opencomposite.ini"));
     }
 
-    private static void enable(Context context, Container container, File driveC) {
-        installPayload(context, driveC);
-
-        File state = new File(driveC, "oxrwxr/" + STATE_FILE);
-        File vrpath = vrpathFile(driveC);
-        String previous, previous32;
-        try (WineRegistryEditor editor = new WineRegistryEditor(systemReg(container))) {
-            previous = editor.getStringValue(OPENXR_KEY, ACTIVE_RUNTIME, "");
-            if (!RUNTIME_JSON.equals(previous)) editor.setStringValue(OPENXR_KEY, ACTIVE_RUNTIME, RUNTIME_JSON);
-            previous32 = editor.getStringValue(OPENXR_KEY_32, ACTIVE_RUNTIME, "");
-            if (!RUNTIME_JSON_32.equals(previous32)) editor.setStringValue(OPENXR_KEY_32, ACTIVE_RUNTIME, RUNTIME_JSON_32);
-        }
-
-        if (!state.isFile()) {
-            if (vrpath.isFile() && !VRPATH.equals(FileUtils.readString(vrpath))) {
-                FileUtils.copy(vrpath, new File(vrpath.getPath() + BACKUP_SUFFIX));
-            }
-            FileUtils.writeString(state, previous + "\n" + previous32 + "\n");
-        }
-
-        if (!vrpath.isFile() || !VRPATH.equals(FileUtils.readString(vrpath))) {
-            vrpath.getParentFile().mkdirs();
-            FileUtils.writeString(vrpath, VRPATH);
-        }
+    private static void writeIfChanged(File file, String text) throws IOException {
+        if (text.isEmpty()) throw new IOException("Empty runtime file " + file.getName());
+        if (file.isFile() && text.equals(FileUtils.readString(file))) return;
+        if (!FileUtils.writeString(file, text)) throw new IOException("Cannot write " + file.getName());
     }
 
-    private static void disable(Container container, File driveC) {
-        File state = new File(driveC, "oxrwxr/" + STATE_FILE);
-        String[] lines = FileUtils.readString(state).split("\n");
-        String previous = lines[0].trim();
-        String previous32 = lines.length > 1 ? lines[1].trim() : "";
-
-        try (WineRegistryEditor editor = new WineRegistryEditor(systemReg(container))) {
-            if (RUNTIME_JSON.equals(editor.getStringValue(OPENXR_KEY, ACTIVE_RUNTIME, ""))) {
-                if (previous.isEmpty()) editor.removeValue(OPENXR_KEY, ACTIVE_RUNTIME);
-                else editor.setStringValue(OPENXR_KEY, ACTIVE_RUNTIME, previous);
-            }
-            if (RUNTIME_JSON_32.equals(editor.getStringValue(OPENXR_KEY_32, ACTIVE_RUNTIME, ""))) {
-                if (previous32.isEmpty()) editor.removeValue(OPENXR_KEY_32, ACTIVE_RUNTIME);
-                else editor.setStringValue(OPENXR_KEY_32, ACTIVE_RUNTIME, previous32);
-            }
-        }
-
-        File vrpath = vrpathFile(driveC);
-        File backup = new File(vrpath.getPath() + BACKUP_SUFFIX);
-        if (backup.isFile()) {
-            FileUtils.copy(backup, vrpath);
-            backup.delete();
-        } else if (vrpath.isFile() && VRPATH.equals(FileUtils.readString(vrpath))) {
-            vrpath.delete();
-        }
-        state.delete();
-    }
-
-    /**
-     * The runtime reads its options from D:\Winlator\oxrwxr\conf.txt, so the shortcut's setting is
-     * written over that file's direct_transport and controller_profile lines; every other line is kept as it was.
-     */
-    private static void writeConf(Container container, boolean directTransport, String controllerProfile) {
+    public static void configure(Container container, Shortcut shortcut) {
+        boolean directTransport = isDirectTransport(shortcut);
+        String controllerProfile = getControllerProfile(shortcut);
         File driveD = new File(container.getRootDir(), ".wine/drive_d");
         File conf = new File(driveD, CONF_FILE);
         // The runtime matches both the key and the value without trimming, so no spaces around the =
@@ -275,73 +225,8 @@ public final class PcvrRuntime {
         if (!written) text.append(line).append("\n");
         if (!controllerWritten) text.append(controllerLine).append("\n");
         conf.getParentFile().mkdirs();
-        FileUtils.writeString(conf, text.toString());
-    }
-
-    private static void installPayload(Context context, File driveC) {
-        File oxrwxrDir = new File(driveC, "oxrwxr");
-        File runtimeBin = new File(driveC, "OpenComposite/Runtime/bin");
-        File version = new File(oxrwxrDir, VERSION_FILE);
-        ContentProfile oxrwxr = newestInstalled(context, ContentProfile.ContentType.CONTENT_TYPE_OXRWXR);
-        ContentProfile openComposite = newestInstalled(context, ContentProfile.ContentType.CONTENT_TYPE_OPENCOMPOSITE);
-        String bundled = FileUtils.readString(context, ASSET_DIR + "/version.txt").trim();
-        if (oxrwxr != null) bundled += " " + ContentsManager.getEntryName(oxrwxr);
-        if (openComposite != null) bundled += " " + ContentsManager.getEntryName(openComposite);
-
-        if (!version.isFile() || !bundled.equals(FileUtils.readString(version).trim()) ||
-                !new File(oxrwxrDir, "openxr_wxr.dll").isFile() || !new File(oxrwxrDir, "openxr_wxr32.dll").isFile() ||
-                !new File(runtimeBin, "vrclient.dll").isFile() || !new File(runtimeBin, "vrclient_x64.dll").isFile()) {
-            oxrwxrDir.mkdirs();
-            runtimeBin.mkdirs();
-            if (oxrwxr == null || openComposite == null)
-                throw new IllegalStateException("Missing bundled PC VR profiles");
-            copyContent(context, oxrwxr, oxrwxrDir);
-            copyContent(context, openComposite, runtimeBin);
-            FileUtils.writeString(version, bundled + "\n");
-        }
-
-        File json = new File(oxrwxrDir, "openxr_simulator.json");
-        if (!json.isFile()) {
-            FileUtils.writeString(json, "{\n    \"file_format_version\": \"1.0.0\",\n    \"runtime\": {\n        \"library_path\": \"C:/oxrwxr/openxr_wxr.dll\"\n    }\n}\n");
-        }
-        File json32 = new File(oxrwxrDir, "openxr_simulator32.json");
-        if (!json32.isFile()) {
-            FileUtils.writeString(json32, "{\n    \"file_format_version\": \"1.0.0\",\n    \"runtime\": {\n        \"library_path\": \"C:/oxrwxr/openxr_wxr32.dll\"\n    }\n}\n");
-        }
-        File ini = new File(runtimeBin, "opencomposite.ini");
-        if (!ini.isFile()) FileUtils.copy(context, ASSET_DIR + "/opencomposite/opencomposite.ini", ini);
-    }
-
-    // Highest version of a runtime installed from a WCP, or null to use the bundled one
-    private static ContentProfile newestInstalled(Context context, ContentProfile.ContentType type) {
-        ContentsManager contentsManager = new ContentsManager(context);
-        contentsManager.syncContents();
-        ContentProfile newest = null;
-        List<ContentProfile> profiles = contentsManager.getProfiles(type);
-        if (profiles != null) {
-            for (ContentProfile profile : profiles) {
-                if (!ContentsManager.getInstallDir(context, profile).isDirectory()) continue;
-                if (newest == null || profile.verCode > newest.verCode) newest = profile;
-            }
-        }
-        return newest;
-    }
-
-    private static void copyContent(Context context, ContentProfile profile, File targetDir) {
-        for (ContentProfile.ContentFile contentFile : profile.fileList) {
-            File target = new File(targetDir, contentFile.target);
-            File source = new File(ContentsManager.getInstallDir(context, profile), contentFile.source);
-            if (!source.isFile() || !target.toPath().normalize().startsWith(targetDir.toPath().normalize())) continue;
-            target.getParentFile().mkdirs();
-            FileUtils.copy(source, target);
-        }
-    }
-
-    private static File vrpathFile(File driveC) {
-        return new File(driveC, "users/" + ImageFs.USER + "/AppData/Local/openvr/openvrpaths.vrpath");
-    }
-
-    private static File systemReg(Container container) {
-        return new File(container.getRootDir(), ".wine/system.reg");
+        if (!FileUtils.writeString(conf, text.toString()))
+            throw new IllegalStateException("Cannot save the PC VR transport settings");
+        active = true;
     }
 }

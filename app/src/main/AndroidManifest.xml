@@ -36,6 +36,10 @@
             android:theme="@style/AppThemeFullscreen"
             android:configChanges="density|orientation|screenSize|keyboard|keyboardHidden|uiMode">
       <meta-data android:name="pvr.app.type" android:value="vr" />
+      <intent-filter>
+        <action android:name="android.intent.action.VIEW" />
+        <category android:name="com.oculus.intent.category.VR" />
+      </intent-filter>
     </activity>
     <activity
             android:name="com.winlator.xr.runtime.MetaQuest" android:exported="false"
@@ -43,14 +47,24 @@
             android:taskAffinity="${applicationId}.vr" android:excludeFromRecents="true"
             android:resizeableActivity="false" android:screenOrientation="landscape"
             android:theme="@style/AppThemeFullscreen"
-            android:configChanges="density|orientation|screenSize|keyboard|keyboardHidden|uiMode" />
+            android:configChanges="density|orientation|screenSize|keyboard|keyboardHidden|uiMode">
+      <intent-filter>
+        <action android:name="android.intent.action.VIEW" />
+        <category android:name="com.oculus.intent.category.VR" />
+      </intent-filter>
+    </activity>
     <activity
             android:name="com.winlator.xr.runtime.PlayForDream" android:exported="false"
             android:launchMode="singleTask" android:process=":vr_process"
             android:taskAffinity="${applicationId}.vr" android:excludeFromRecents="true"
             android:resizeableActivity="false" android:screenOrientation="landscape"
             android:theme="@style/AppThemeFullscreen"
-            android:configChanges="density|orientation|screenSize|keyboard|keyboardHidden|uiMode" />
+            android:configChanges="density|orientation|screenSize|keyboard|keyboardHidden|uiMode">
+      <intent-filter>
+        <action android:name="android.intent.action.VIEW" />
+        <category android:name="com.yvr.intent.category.VR" />
+      </intent-filter>
+    </activity>
     <meta-data android:name="com.oculus.supportedDevices" android:value="quest2|questpro|quest3|quest3s" />
   </application>
 </manifest>

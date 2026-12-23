@@ -35,9 +35,9 @@ static bool XrEngineHasExtension(const XrExtensionProperties* available, uint32_
     return false;
 }
 
-void XrEngineInit(struct XrEngine* engine, void* system, const char* name, int version) {
+XrResult XrEngineInit(struct XrEngine* engine, void* system, const char* name, int version) {
     if (engine->Initialized)
-        return;
+        return XR_SUCCESS;
     // The caller has initialized the headset-specific flags.
 
 #ifdef ANDROID
@@ -52,7 +52,8 @@ void XrEngineInit(struct XrEngine* engine, void* system, const char* name, int v
         loader_info.next = NULL;
         loader_info.applicationVM = java->vm;
         loader_info.applicationContext = java->activity;
-        xrInitializeLoaderKHR((XrLoaderInitInfoBaseHeaderKHR *) &loader_info);
+        XrResult loaded = xrInitializeLoaderKHR((XrLoaderInitInfoBaseHeaderKHR *) &loader_info);
+        if (XR_FAILED(loaded)) return loaded;
     }
 #endif
 
@@ -159,13 +160,14 @@ void XrEngineInit(struct XrEngine* engine, void* system, const char* name, int v
     if (result != XR_SUCCESS)
     {
         ALOGE("Failed to create XR instance: %d", (int)result);
-        exit(1);
+        return result;
     }
 
     XrInstanceProperties instance_properties;
     instance_properties.type = XR_TYPE_INSTANCE_PROPERTIES;
     instance_properties.next = NULL;
-    OXR(xrGetInstanceProperties(engine->Instance, &instance_properties));
+    result = xrGetInstanceProperties(engine->Instance, &instance_properties);
+    if (XR_FAILED(result)) return result;
     ALOGV("Runtime %s: Version : %d.%d.%d", instance_properties.runtimeName,
           XR_VERSION_MAJOR(instance_properties.runtimeVersion),
           XR_VERSION_MINOR(instance_properties.runtimeVersion),
@@ -181,18 +183,21 @@ void XrEngineInit(struct XrEngine* engine, void* system, const char* name, int v
     if (result != XR_SUCCESS)
     {
         ALOGE("Failed to get system");
-        exit(1);
+        return result;
     }
 
     // Get the graphics requirements.
 #ifdef XR_USE_GRAPHICS_API_OPENGL_ES
     PFN_xrGetOpenGLESGraphicsRequirementsKHR pfnGetOpenGLESGraphicsRequirementsKHR = NULL;
-    OXR(xrGetInstanceProcAddr(engine->Instance, "xrGetOpenGLESGraphicsRequirementsKHR",
-                              (PFN_xrVoidFunction*)(&pfnGetOpenGLESGraphicsRequirementsKHR)));
+    result = xrGetInstanceProcAddr(engine->Instance, "xrGetOpenGLESGraphicsRequirementsKHR",
+                                   (PFN_xrVoidFunction*)(&pfnGetOpenGLESGraphicsRequirementsKHR));
+    if (XR_FAILED(result)) return result;
+    if (!pfnGetOpenGLESGraphicsRequirementsKHR) return XR_ERROR_FUNCTION_UNSUPPORTED;
 
     XrGraphicsRequirementsOpenGLESKHR graphics_requirements = {};
     graphics_requirements.type = XR_TYPE_GRAPHICS_REQUIREMENTS_OPENGL_ES_KHR;
-    OXR(pfnGetOpenGLESGraphicsRequirementsKHR(engine->Instance, engine->SystemId, &graphics_requirements));
+    result = pfnGetOpenGLESGraphicsRequirementsKHR(engine->Instance, engine->SystemId, &graphics_requirements);
+    if (XR_FAILED(result)) return result;
 #endif
 
 #ifdef ANDROID
@@ -200,23 +205,24 @@ void XrEngineInit(struct XrEngine* engine, void* system, const char* name, int v
     engine->MainThreadId = gettid();
 #endif
     engine->Initialized = true;
+    return XR_SUCCESS;
 }
 
 void XrEngineDestroy(struct XrEngine* engine)
 {
-    if (engine->Initialized)
+    if (engine->Instance != XR_NULL_HANDLE)
     {
         xrDestroyInstance(engine->Instance);
+        engine->Instance = XR_NULL_HANDLE;
         engine->Initialized = false;
     }
 }
 
-void XrEngineEnter(struct XrEngine* engine)
+XrResult XrEngineEnter(struct XrEngine* engine)
 {
     if (engine->Session)
     {
-        ALOGE("EnterXR called with existing session");
-        return;
+        return XR_ERROR_SESSION_RUNNING;
     }
 
     // Create the OpenXR Session.
@@ -240,7 +246,7 @@ void XrEngineEnter(struct XrEngine* engine)
     if (result != XR_SUCCESS)
     {
         ALOGE("Failed to create XR session: %d", (int)result);
-        exit(1);
+        return result;
     }
 
     // Create a space to the first path
@@ -248,20 +254,20 @@ void XrEngineEnter(struct XrEngine* engine)
     space_info.type = XR_TYPE_REFERENCE_SPACE_CREATE_INFO;
     space_info.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
     space_info.poseInReferenceSpace.orientation.w = 1.0f;
-    OXR(xrCreateReferenceSpace(engine->Session, &space_info, &engine->HeadSpace));
+    return xrCreateReferenceSpace(engine->Session, &space_info, &engine->HeadSpace);
 }
 
 void XrEngineLeave(struct XrEngine* engine)
 {
     if (engine->Session)
     {
-        OXR(xrDestroySpace(engine->HeadSpace));
+        if (engine->HeadSpace != XR_NULL_HANDLE) OXR(xrDestroySpace(engine->HeadSpace));
         // StageSpace is optional.
         if (engine->StageSpace != XR_NULL_HANDLE)
         {
             OXR(xrDestroySpace(engine->StageSpace));
         }
-        OXR(xrDestroySpace(engine->FakeSpace));
+        if (engine->FakeSpace != XR_NULL_HANDLE) OXR(xrDestroySpace(engine->FakeSpace));
         engine->CurrentSpace = XR_NULL_HANDLE;
         OXR(xrDestroySession(engine->Session));
         engine->Session = XR_NULL_HANDLE;

@@ -36,6 +36,7 @@ std::map<int, XrReferenceSpaceCreateInfo> xr_info;
 std::map<int, XrSpace> xr_spaces;
 XrVector3f xr_camera_offset = {};
 bool xr_initialized = false;
+static jobject xr_activity = nullptr;
 bool xr_curvedScreen = false;
 bool xr_usePassthrough = false;
 bool xr_fovPassthrough = false;
@@ -219,14 +220,12 @@ Java_com_winlator_xr_XrActivity_sendManufacturer(JNIEnv *env, jobject thiz, jstr
     env->ReleaseStringUTFChars(manufacturer, nativeStr);
 }
 
-JNIEXPORT void JNICALL
+JNIEXPORT jint JNICALL
 Java_com_winlator_xr_XrActivity_init(JNIEnv *env, jobject obj, jint width, jint height,
                                      jint refresh, jint cpu, jint gpu) {
 
     // Do not allow second initialization
-    if (xr_initialized) {
-        return;
-    }
+    if (xr_initialized) return XR_SUCCESS;
     memset(&xr_module_engine, 0, sizeof(xr_module_engine));
     const bool pico = !strcasecmp(gManufacturer, "PICO");
     const bool quest = !strcasecmp(gManufacturer, "META") || !strcasecmp(gManufacturer, "OCULUS");
@@ -248,17 +247,26 @@ Java_com_winlator_xr_XrActivity_init(JNIEnv *env, jobject obj, jint width, jint 
     // Init XR
     xrJava java;
     java.vm = vm;
-    java.activity = env->NewGlobalRef(obj);
-    XrEngineInit(&xr_module_engine, &java, "Winlator", 1);
-
-    // Enter XR
-    XrEngineEnter(&xr_module_engine);
+    xr_activity = env->NewGlobalRef(obj);
+    java.activity = xr_activity;
+    XrResult result = XrEngineInit(&xr_module_engine, &java, "Winlator", 1);
+    if (result == XR_SUCCESS) result = XrEngineEnter(&xr_module_engine);
+    if (result != XR_SUCCESS) {
+        // The UI renderer also owns an EGL context. Do not run process exit
+        // handlers on this render thread when the headset is unavailable.
+        XrEngineLeave(&xr_module_engine);
+        XrEngineDestroy(&xr_module_engine);
+        env->DeleteGlobalRef(xr_activity);
+        xr_activity = nullptr;
+        return result;
+    }
     XrInputInit(&xr_module_engine, &xr_module_input);
     XrRendererInit(&xr_module_engine, &xr_module_renderer);
     XrDirectSetSpaceResolver(direct_space);
     XrDirectStart();
     xr_initialized = true;
     ALOGV("Init called");
+    return XR_SUCCESS;
 }
 
 JNIEXPORT jboolean JNICALL
@@ -289,6 +297,8 @@ Java_com_winlator_xr_XrActivity_nativeShutdown(JNIEnv *env, jobject obj) {
     XrRendererDestroy(&xr_module_engine, &xr_module_renderer);
     XrEngineLeave(&xr_module_engine);
     XrEngineDestroy(&xr_module_engine);
+    env->DeleteGlobalRef(xr_activity);
+    xr_activity = nullptr;
     ALOGV("Shutdown called");
 }
 
@@ -861,7 +871,7 @@ Java_com_winlator_xr_XrActivity_updateActionSpace(JNIEnv *env, jobject thiz, jin
         space_info.poseInActionSpace.position.z = z;
         if (xrCreateActionSpace(xr_module_engine.Session, &space_info, &output) != XR_SUCCESS) {
             ALOGE("Failed to create action space %d", space);
-            std::exit(-1);
+            return;
         }
         xr_spaces[space] = output;
     }
@@ -889,7 +899,7 @@ Java_com_winlator_xr_XrActivity_updateReferenceSpace(JNIEnv *env, jobject thiz, 
         XrReferenceSpaceCreateInfo recentered = stage_recentered(space_info);
         if (xrCreateReferenceSpace(xr_module_engine.Session, &recentered, &output) != XR_SUCCESS) {
             ALOGE("Failed to create reference space %d", space);
-            std::exit(-1);
+            return;
         }
         xr_info[space] = space_info;
         xr_spaces[space] = output;

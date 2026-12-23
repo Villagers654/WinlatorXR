@@ -55,6 +55,7 @@ public class XrActivity extends XServerDisplayActivity {
     private static XrInput xrInput;
     private static volatile boolean xrShutDown = false;
     private boolean closing = false;
+    private ResultReceiver host;
     private boolean exitRequestHandled = false;
 
     // Configuration flags
@@ -171,8 +172,8 @@ public class XrActivity extends XServerDisplayActivity {
     public void onCreate(Bundle savedInstanceState) {
         // A process death ends the host session even if Wine never writes a
         // status file. The local binder stays alive for this VR process.
-        ResultReceiver receiver = getIntent().getParcelableExtra(EmbeddedRuntime.SESSION);
-        if (receiver != null) {
+        host = getIntent().getParcelableExtra(EmbeddedRuntime.SESSION);
+        if (host != null) {
             Bundle result = new Bundle();
             result.putBinder(EmbeddedRuntime.SESSION, new Binder());
             result.putParcelable(EmbeddedRuntime.CONTROL, new ResultReceiver(new Handler(Looper.getMainLooper())) {
@@ -180,7 +181,7 @@ public class XrActivity extends XServerDisplayActivity {
                     if (code == EmbeddedRuntime.FINISH && !closing && !isFinishing()) exitApp();
                 }
             });
-            receiver.send(EmbeddedRuntime.STARTED, result);
+            host.send(EmbeddedRuntime.STARTED, result);
         }
         super.onCreate(savedInstanceState);
         loadSessionSettings();
@@ -414,7 +415,18 @@ public class XrActivity extends XServerDisplayActivity {
     }
 
     // Rendering
-    public native void init(int width, int height, int refresh, int cpu, int gpu);
+    public native int init(int width, int height, int refresh, int cpu, int gpu);
+
+    // Called on the GL thread after native initialization has rolled back.
+    public void startupFailed(int result) {
+        xrShutDown = true;
+        if (host != null) {
+            Bundle data = new Bundle();
+            data.putInt(EmbeddedRuntime.XR_RESULT, result);
+            host.send(EmbeddedRuntime.START_FAILED, data);
+        }
+        runOnUiThread(this::exitApp);
+    }
     public native void nativeShutdown();
     public native boolean nativeIsExitRequested();
     public native void bindFramebuffer();

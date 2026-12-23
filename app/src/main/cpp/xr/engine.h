@@ -102,8 +102,8 @@ struct XrEngine {
     bool Initialized;
 };
 
-void XrEngineInit(struct XrEngine* engine, void* system, const char* name, int version);
+XrResult XrEngineInit(struct XrEngine* engine, void* system, const char* name, int version);
 void XrEngineDestroy(struct XrEngine* engine);
-void XrEngineEnter(struct XrEngine* engine);
+XrResult XrEngineEnter(struct XrEngine* engine);
 void XrEngineLeave(struct XrEngine* engine);
 void XrEngineWaitForFrame(struct XrEngine* engine);

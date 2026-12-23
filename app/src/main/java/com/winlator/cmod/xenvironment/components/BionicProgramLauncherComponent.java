@@ -13,7 +13,6 @@ import com.winlator.cmod.container.Container;
 import com.winlator.cmod.container.Shortcut;
 import com.winlator.cmod.core.EnvVars;
 import com.winlator.cmod.core.ProcessHelper;
-import com.winlator.cmod.core.TarCompressorUtils;
 import com.winlator.cmod.core.WineInfo;
 import com.winlator.cmod.inputcontrols.ControllerManager;
 import com.winlator.cmod.xconnector.UnixSocketConfig;
@@ -43,22 +42,8 @@ public final class BionicProgramLauncherComponent extends EnvironmentComponent {
         this.settings = settings;
     }
 
-    private void installFexCore() {
-        String version = container.getFEXCoreVersion();
-        File target = new File(container.getRootDir(), ".wine/drive_c/windows/system32");
-        if (version.equals(container.getExtra("fexcoreVersion")) &&
-                new File(target, "libarm64ecfex.dll").isFile() &&
-                new File(target, "libwow64fex.dll").isFile()) return;
-        if (!TarCompressorUtils.extract(TarCompressorUtils.Type.ZSTD, environment.getContext(),
-                "fexcore/fexcore-" + version + ".tzst", target))
-            throw new IllegalStateException("Could not install FEXCore");
-        container.putExtra("fexcoreVersion", version);
-        container.saveData();
-    }
-
     @Override
     public synchronized void start() {
-        installFexCore();
         process = execGuestProgram();
     }
 
@@ -100,7 +85,10 @@ public final class BionicProgramLauncherComponent extends EnvironmentComponent {
         envVars.put("HOME", imageFs.home_path);
         envVars.put("USER", ImageFs.USER);
         envVars.put("TMPDIR", rootDir.getPath() + "/usr/tmp");
-        envVars.put("LD_LIBRARY_PATH", rootDir.getPath() + "/usr/lib" + ":" + "/system/lib64");
+        String libDir = context.getApplicationInfo().nativeLibraryDir;
+        // The Wine PulseAudio driver and the audio server use the same
+        // installer-owned client libraries.
+        envVars.put("LD_LIBRARY_PATH", imageFs.getLibDir() + ":" + libDir + ":/system/lib64");
         envVars.put("XDG_CONFIG_DIRS", rootDir.getPath() + "/usr/etc/xdg");
         envVars.put("GST_PLUGIN_PATH", rootDir.getPath() + "/usr/lib/gstreamer-1.0");
         envVars.put("FONTCONFIG_PATH", rootDir.getPath() + "/usr/etc/fonts");
@@ -145,7 +133,6 @@ public final class BionicProgramLauncherComponent extends EnvironmentComponent {
         envVars.put("ANDROID_RESOLV_DNS", primaryDNS);
         envVars.put("WINE_NEW_NDIS", "1");
         
-        String libDir = context.getApplicationInfo().nativeLibraryDir;
         String kgslShimPath = libDir + "/libkgsl_turnip_shim.so";
         String sysvPath = imageFs.getLibDir() + "/libandroid-sysvshm.so";
         String ld_preload = (new File(sysvPath).exists() ? sysvPath + ":" : "") + libDir + "/libevshim.so";
