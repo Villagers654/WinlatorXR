@@ -4,6 +4,8 @@ import android.content.Context;
 import android.net.Uri;
 import android.util.Log;
 
+import com.github.luben.zstd.ZstdInputStream;
+
 import org.apache.commons.compress.archivers.ArchiveInputStream;
 import org.apache.commons.compress.archivers.ArchiveOutputStream;
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
@@ -12,8 +14,8 @@ import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream;
 import org.apache.commons.compress.archivers.tar.TarConstants;
 import org.apache.commons.compress.compressors.xz.XZCompressorInputStream;
 import org.apache.commons.compress.compressors.xz.XZCompressorOutputStream;
-import org.apache.commons.compress.compressors.zstandard.ZstdCompressorInputStream;
 import org.apache.commons.compress.compressors.zstandard.ZstdCompressorOutputStream;
+import org.apache.commons.compress.utils.IOUtils;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
@@ -24,6 +26,8 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.RandomAccessFile;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 
 public abstract class TarCompressorUtils {
@@ -159,6 +163,26 @@ public abstract class TarCompressorUtils {
         }
     }
 
+    private static final byte[] ZERO_PAGE = new byte[4096];
+
+    // ARM64EC Wine DLLs align sections to 64 KiB. Leave zero pages as holes
+    // on the private filesystem, preserving the PE bytes and section offsets.
+    private static void extractSparse(InputStream tar, File file, long size, byte[] page) throws IOException {
+        try (RandomAccessFile out = new RandomAccessFile(file, "rw")) {
+            long written = 0;
+            for (long pos = 0; pos < size; pos += page.length) {
+                int length = (int) Math.min(page.length, size - pos);
+                if (IOUtils.readFully(tar, page, 0, length) != length)
+                    throw new IOException("Truncated archive entry " + file.getName());
+                if (length == page.length && Arrays.equals(page, ZERO_PAGE)) continue;
+                if (written != pos) out.seek(pos);
+                out.write(page, 0, length);
+                written = pos + length;
+            }
+            if (written != size) out.setLength(size);
+        }
+    }
+
     private static boolean extract(Type type, InputStream source, File destination, OnExtractFileListener onExtractFileListener) {
         if (source == null) return false;
         try (InputStream inStream = getCompressorInputStream(type, source);
@@ -166,6 +190,7 @@ public abstract class TarCompressorUtils {
             // The system image contains thousands of small files. Reuse
             // one copy buffer instead of allocating two for every member.
             byte[] buffer = new byte[StreamUtils.BUFFER_SIZE];
+            byte[] page = new byte[ZERO_PAGE.length];
             TarArchiveEntry entry;
             while ((entry = (TarArchiveEntry)tar.getNextEntry()) != null) {
                 if (!tar.canReadEntryData(entry)) return false;
@@ -187,6 +212,8 @@ public abstract class TarCompressorUtils {
                     java.nio.file.Files.deleteIfExists(file.toPath());
                     if (entry.isSymbolicLink()) {
                         java.nio.file.Files.createSymbolicLink(file.toPath(), new File(entry.getLinkName()).toPath());
+                    } else if (entry.getName().startsWith("lib/wine/aarch64-windows/")) {
+                        extractSparse(tar, file, entry.getSize(), page);
                     } else {
                         try (OutputStream out = new FileOutputStream(file)) {
                             int count;
@@ -197,6 +224,9 @@ public abstract class TarCompressorUtils {
 
                 if (!entry.isSymbolicLink()) FileUtils.chmod(file, 0771);
             }
+            // The tar end markers can precede the frame footer. A truncated
+            // or corrupt frame must not leave an apparently complete install.
+            if (type == Type.ZSTD) while (inStream.read(buffer) != -1) {}
             return true;
         }
         catch (IOException e) {
@@ -296,7 +326,9 @@ public abstract class TarCompressorUtils {
             return new XZCompressorInputStream(source);
         }
         else if (type == Type.ZSTD) {
-            return new ZstdCompressorInputStream(source);
+            // Use one Zstandard block for the tar reader's small record reads
+            // and padding skips. Keep the decoder's frame checksum enabled.
+            return new BufferedInputStream(new ZstdInputStream(source), 128 * 1024);
         }
         return null;
     }
