@@ -242,8 +242,6 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
 
         ControllerManager.getInstance().init(this);
 
-        setupAudioDeviceListener();
-
         startupDialog = new XrStartupDialog(this);
         preferences = PreferenceManager.getDefaultSharedPreferences(this);
 
@@ -418,6 +416,12 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
             xinputDisabledFromShortcut = parseBoolean(xinputDisabledString);
             // Pass the value to WinHandler
             winHandler.setXInputDisabled(xinputDisabledFromShortcut);
+        }
+
+        // Only ALSA rebuilds streams on device changes. Registering a callback
+        // for PulseAudio can block shutdown if Android's audio service dies.
+        if (audioDriver.equals("alsa") || audioDriver.equals("alsa-reflector")) {
+            setupAudioDeviceListener();
         }
 
         this.graphicsDriverConfig = GraphicsDriverConfigDialog.parseGraphicsDriverConfig(graphicsDriverConfig);
