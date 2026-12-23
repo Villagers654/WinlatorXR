@@ -42,7 +42,9 @@ public class PulseAudioComponent extends EnvironmentComponent {
         File configFile = new File(workingDir, "default.pa");
         FileUtils.writeString(configFile, String.join("\n",
             "load-module module-native-protocol-unix auth-anonymous=1 auth-cookie-enabled=0 socket=\""+socketConfig.path+"\"",
-            "load-module module-aaudio-sink",
+            // Request 48 kHz explicitly. PulseAudio's 44.1 kHz default and the
+            // native rate query both crash the Android 10 emulator's audio service.
+            "load-module module-aaudio-sink rate=48000",
             "set-default-sink AAudioSink"
         ));
 
