@@ -6,7 +6,6 @@ import android.net.Uri;
 import com.winlator.cmod.container.Container;
 import com.winlator.cmod.xenvironment.ImageFs;
 import com.winlator.cmod.xenvironment.XEnvironment;
-import com.winlator.cmod.xenvironment.components.GuestProgramLauncherComponent;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -25,9 +24,15 @@ public abstract class WineUtils {
         File[] files = (new File(dosdevicesPath)).listFiles();
         if (files != null) for (File file : files) if (file.getName().matches("[a-z]:")) file.delete();
 
-        // Do not expose Android storage or the host's app data to Windows.
+        // Keep shared storage and unrelated app directories off the drive list.
         // The host attaches the current game inside drive_c before launch.
         FileUtils.symlink("../drive_c", dosdevicesPath+"/c:");
+        // OXRWXR reads its transport configuration from D. Give it a settings
+        // directory inside this prefix, independent of Android's Downloads.
+        File config = new File(container.getRootDir(), ".wine/drive_d");
+        if (FileUtils.isSymlink(config) || (!config.isDirectory() && !config.mkdir()))
+            throw new IllegalStateException("Cannot create the PC VR settings directory");
+        FileUtils.symlink("../drive_d", dosdevicesPath+"/d:");
     }
 
     private static void setWindowMetrics(WineRegistryEditor registryEditor) {

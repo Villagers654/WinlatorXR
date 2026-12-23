@@ -7,68 +7,23 @@ import androidx.preference.PreferenceManager;
 
 import com.winlator.cmod.container.Shortcut;
 
-/**
- * Settings that belong to the game being played rather than to the app.
- *
- * The XR menu, motion controls and screen effects used to write straight into the app-wide
- * preferences, so turning passthrough off for one game turned it off for every game, and the
- * next launch of anything picked the change up. These settings now live in the launching
- * shortcut's Extra Data instead, and the app-wide preference is what a shortcut inherits
- * until it has an answer of its own: a read falls through to the global value, and only a
- * write made during a session pins the value to that one game.
- *
- * A container launched with no shortcut has nowhere to pin anything, so it reads and writes
- * the global preferences exactly as before. The same is true of the Settings screen, which
- * runs with no session and therefore edits the defaults every shortcut inherits.
- *
- * Writes are durable by the time they return. That matters here: a session ends by killing
- * its own process (XrRenderer autoclose, XrActivity.closeSession), which gives an
- * asynchronous SharedPreferences.apply() no chance to reach disk.
- */
+/** In-session settings inherit the app defaults until changed for a given game. */
 public final class SessionSettings {
-    /**
-     * The shortcut that launched the running session, or null when there is none. Set once in
-     * XServerDisplayActivity.onCreate; a session lives in its own process, so this cannot
-     * outlive the game it belongs to.
-     */
     private static volatile Shortcut shortcut;
 
     private SessionSettings() {}
 
-    public static void setShortcut(Shortcut value) {
-        shortcut = value;
-    }
+    public static void setShortcut(Shortcut value) { shortcut = value; }
 
-    public static Shortcut getShortcut() {
-        return shortcut;
-    }
-
-    /** Whether settings changed right now would be pinned to a game rather than the app. */
-    public static boolean isPerShortcut() {
-        return shortcut != null;
-    }
-
-    /** Whether the game being played has an answer of its own for this key. */
     public static boolean isOverridden(String key) {
-        Shortcut current = shortcut;
-        if (current == null) return false;
-        synchronized (current) {
-            return current.hasExtra(key);
-        }
+        return shortcut != null && shortcut.hasExtra(key);
     }
 
     private static SharedPreferences prefs(Context context) {
         return PreferenceManager.getDefaultSharedPreferences(context);
     }
 
-    /**
-     * The shortcut's answer for a key, or null when it has none and the global one applies.
-     *
-     * Locked on the shortcut because a session touches these from more than one thread: the
-     * menus from the UI thread, the screen distance from the XR render thread when a grip is
-     * released, and WinHandler's gyro load from its own thread. The JSONObject behind the
-     * extras is not thread safe, and a write rewrites the .desktop file.
-     */
+    // Menus, the render thread and WinHandler can access the same key.
     private static String override(String key) {
         Shortcut current = shortcut;
         if (current == null) return null;

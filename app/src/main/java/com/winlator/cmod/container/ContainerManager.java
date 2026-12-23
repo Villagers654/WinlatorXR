@@ -1,692 +1,107 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 package com.winlator.cmod.container;
 
 import android.content.Context;
-import android.content.res.AssetManager;
-import android.os.Environment;
-import android.os.Handler;
-import android.os.Looper;
 import android.util.Log;
 
-import com.winlator.cmod.R;
-import com.winlator.cmod.contents.ContentProfile;
-import com.winlator.cmod.contents.ContentsManager;
-import com.winlator.cmod.core.Callback;
 import com.winlator.cmod.core.FileUtils;
-import com.winlator.cmod.core.OnExtractFileListener;
 import com.winlator.cmod.core.TarCompressorUtils;
-import com.winlator.cmod.core.WineInfo;
 import com.winlator.cmod.xenvironment.ImageFs;
 
-import java.io.FilenameFilter;
-import java.util.Arrays;
-import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.File;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.Comparator;
-import java.util.concurrent.Executors;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.util.function.BooleanSupplier;
 
-public class ContainerManager {
-    // Any .tzst/.txz container image dropped in assets/containers/ at build time is picked up
-    // here — no fixed filename required. Used both for the auto-created first container
-    // (MainActivity.autoCreateDefaultContainersIfNeeded) and the manual "Import bundled container"
-    // menu action (ContainersFragment).
-    public static final String BUNDLED_CONTAINERS_ASSET_DIR = "containers";
-
-    private final ArrayList<Container> containers = new ArrayList<>();
-    private int maxContainerId = 0;
-    private final File homeDir;
+/** A single private PC VR prefix, published only after all files are ready. */
+public final class ContainerManager {
     private final Context context;
-
-    private boolean isInitialized = false; // New flag to track initialization
+    private final File home;
+    private Container container;
 
     public ContainerManager(Context context) {
         this.context = context;
-        File rootDir = ImageFs.find(context).getRootDir();
-        homeDir = new File(rootDir, "home");
-        loadContainers();
-        isInitialized = true;
-    }
-
-    // Check if the ContainerManager is fully initialized
-    public boolean isInitialized() {
-        return isInitialized;
-    }
-
-    public ArrayList<Container> getContainers() {
-        return containers;
-    }
-
-    // Load containers from the home directory
-    public void loadContainers() {
-        containers.clear();
-        maxContainerId = 0;
-
-        File[] files = homeDir.listFiles();
-        if (files != null) {
-            for (File file : files) {
-                if (file.isDirectory()) {
-                    try {
-                        if (file.getName().startsWith(ImageFs.USER + "-")) {
-                            Container container = new Container(
-                                    Integer.parseInt(file.getName().replace(ImageFs.USER + "-", "")), this
-                            );
-
-                            container.setRootDir(new File(homeDir, ImageFs.USER + "-" + container.id));
-                            JSONObject data = new JSONObject(FileUtils.readString(container.getConfigFile()));
-                            container.loadData(data);
-                            containers.add(container);
-                            maxContainerId = Math.max(maxContainerId, container.id);
-                        }
-                    } catch (Exception e) {
-                        Log.e("ContainerManager", "Error loading containers", e);
-                    }
-                }
-            }
-        }
-        // listFiles() has no guaranteed order, so list them in the order they were created
-        Collections.sort(containers, (a, b) -> Integer.compare(a.id, b.id));
-    }
-
-
-    public Context getContext() {
-        return context;
-    }
-
-
-    public void activateContainer(Container container) {
-        container.setRootDir(new File(homeDir, ImageFs.USER+"-"+container.id));
-        File file = new File(homeDir, ImageFs.USER);
-        file.delete();
-        FileUtils.symlink("./"+ImageFs.USER+"-"+container.id, file.getPath());
-    }
-
-    public void createContainerAsync(final JSONObject data, ContentsManager contentsManager, Callback<Container> callback) {
-        final Handler handler = new Handler();
-        Executors.newSingleThreadExecutor().execute(() -> {
-            final Container container = createContainer(data, contentsManager);
-            handler.post(() -> callback.call(container));
-        });
-    }
-
-    public void duplicateContainerAsync(Container container, Runnable callback) {
-        final Handler handler = new Handler();
-        Executors.newSingleThreadExecutor().execute(() -> {
-            duplicateContainer(container);
-            handler.post(callback);
-        });
-    }
-
-    public void removeContainerAsync(Container container, Runnable callback) {
-        final Handler handler = new Handler();
-        Executors.newSingleThreadExecutor().execute(() -> {
-            removeContainer(container);
-            handler.post(callback);
-        });
-    }
-
-    public Container createContainer(JSONObject data, ContentsManager contentsManager) {
-        try {
-            int id = maxContainerId + 1;
-            data.put("id", id);
-
-            File containerDir = new File(homeDir, ImageFs.USER+"-"+id);
-            if (!containerDir.mkdirs()) return null;
-
-            Container container = new Container(id, this);
-            container.setRootDir(containerDir);
-            container.loadData(data);
-
-            container.setWineVersion(data.getString("wineVersion"));
-
-            if (!extractContainerPatternFile(container, container.getWineVersion(), contentsManager, containerDir, null)) {
-                FileUtils.delete(containerDir);
-                return null;
-            }
-
-//            // Extract the selected graphics driver files
-//            String driverVersion = container.getGraphicsDriverVersion();
-//            if (!extractGraphicsDriverFiles(driverVersion, containerDir, null)) {
-//                FileUtils.delete(containerDir);
-//                return null;
-//            }
-
-            container.saveData();
-            maxContainerId++;
-            containers.add(container);
-            return container;
-        } catch (JSONException e) {
-            e.printStackTrace();
-        }
-        return null;
-    }
-
-
-    private void duplicateContainer(Container srcContainer) {
-        int id = maxContainerId + 1;
-
-        File dstDir = new File(homeDir, ImageFs.USER + "-" + id);
-        if (!dstDir.mkdirs()) return;
-
-        // Use the refactored copy method that doesn't require a Context for File operations
-        if (!FileUtils.copy(srcContainer.getRootDir(), dstDir, file -> FileUtils.chmod(file, 0771))) {
-            FileUtils.delete(dstDir);
-            return;
-        }
-
-        Container dstContainer = new Container(id, this);
-        dstContainer.setRootDir(dstDir);
-        dstContainer.setName(srcContainer.getName() + " (" + context.getString(R.string._copy) + ")");
-        dstContainer.setScreenSize(srcContainer.getScreenSize());
-        dstContainer.setEnvVars(srcContainer.getEnvVars());
-        dstContainer.setCPUList(srcContainer.getCPUList());
-        dstContainer.setCPUListWoW64(srcContainer.getCPUListWoW64());
-        dstContainer.setGraphicsDriver(srcContainer.getGraphicsDriver());
-        dstContainer.setDXWrapper(srcContainer.getDXWrapper());
-        dstContainer.setDXWrapperConfig(srcContainer.getDXWrapperConfig());
-        dstContainer.setAudioDriver(srcContainer.getAudioDriver());
-        dstContainer.setWinComponents(srcContainer.getWinComponents());
-        dstContainer.setDrives(srcContainer.getDrives());
-        dstContainer.setShowFPS(srcContainer.isShowFPS());
-        dstContainer.setWoW64Mode(srcContainer.isWoW64Mode());
-        dstContainer.setStartupSelection(srcContainer.getStartupSelection());
-        dstContainer.setBox64Preset(srcContainer.getBox64Preset());
-        dstContainer.setDesktopTheme(srcContainer.getDesktopTheme());
-        dstContainer.setRcfileId(srcContainer.getRCFileId());
-        dstContainer.setWineVersion(srcContainer.getWineVersion());
-        dstContainer.saveData();
-
-        maxContainerId++;
-        containers.add(dstContainer);
-    }
-
-
-    private void removeContainer(Container container) {
-        if (FileUtils.delete(container.getRootDir())) containers.remove(container);
-    }
-
-    public ArrayList<Shortcut> loadShortcuts() {
-        ArrayList<Shortcut> shortcuts = new ArrayList<>();
-
-        for (Container container : containers) {
-            File desktopDir = container.getDesktopDir();
-            File[] list = (desktopDir.exists() ? desktopDir.listFiles() : null);
-            if (list == null) continue;
-
-            for (File file : list) {
-                if (!file.getName().toLowerCase().endsWith(".desktop")) continue;
-
-                try {
-                    shortcuts.add(new Shortcut(container, file));
-                } catch (Exception ex) {
-                    Log.w("ContainerManager",
-                            "Skipping malformed shortcut: " + file.getAbsolutePath(), ex);
-                    // TODO: move the bad file to a “quarantine” folder or delete it
-                }
-            }
-        }
-
-        shortcuts.sort(Comparator.comparing(a -> a.name, String::compareToIgnoreCase));
-        return shortcuts;
-    }
-
-
-    public int getNextContainerId() {
-        return maxContainerId + 1;
-    }
-
-    public Container getContainerById(int id) {
-        for (Container container : containers) if (container.id == id) return container;
-        return null;
-    }
-
-    private void extractCommonDlls(WineInfo wineInfo, String srcName, String dstName, File containerDir, OnExtractFileListener onExtractFileListener) throws JSONException {
-        File srcDir = new File(wineInfo.path + "/lib/wine/" + srcName);
-
-        File[] srcfiles = srcDir.listFiles(file -> file.isFile());
-
-        for (File file : srcfiles) {
-            String dllName = file.getName();
-            if (dllName.equals("iexplore.exe") && wineInfo.isArm64EC() && srcName.equals("aarch64-windows"))
-                file = new File(wineInfo.path + "/lib/wine/" + "i386-windows/iexplore.exe");
-            File dstFile = new File(containerDir, ".wine/drive_c/windows/" + dstName + "/" + dllName);
-            if (dstFile.exists()) continue;
-            if (onExtractFileListener != null ) {
-                dstFile = onExtractFileListener.onExtractFile(dstFile, 0);
-                if (dstFile == null) continue;
-            }
-            FileUtils.copy(file, dstFile);
-        }
-    }
-
-    public boolean extractContainerPatternFile(Container container, String wineVersion, ContentsManager contentsManager, File containerDir, OnExtractFileListener onExtractFileListener) {
-        WineInfo wineInfo = WineInfo.fromIdentifier(context, contentsManager, wineVersion);
-        String containerPattern = wineVersion + "_container_pattern.tzst";
-        boolean result = TarCompressorUtils.extract(TarCompressorUtils.Type.ZSTD, context, containerPattern, containerDir, onExtractFileListener);
-
-        if (!result) {
-            File containerPatternFile = new File(wineInfo.path + "/prefixPack.txz");
-            result = TarCompressorUtils.extract(TarCompressorUtils.Type.XZ, containerPatternFile, containerDir);
-        }
-
-        if (result) {
+        home = new File(ImageFs.find(context).getRootDir(), "home/" + ImageFs.USER + "-1");
+        if (home.isDirectory() && !FileUtils.isSymlink(home)) {
+            Container existing = new Container(1, this);
+            existing.setRootDir(home);
             try {
-                if (wineInfo.isArm64EC())
-                    extractCommonDlls(wineInfo, "aarch64-windows", "system32", containerDir, onExtractFileListener); // arm64ec only
-                else
-                    extractCommonDlls(wineInfo, "x86_64-windows", "system32", containerDir, onExtractFileListener);
-
-                extractCommonDlls(wineInfo, "i386-windows", "syswow64", containerDir, onExtractFileListener);
-            }
-            catch (JSONException e) {
-                return false;
+                existing.loadData(new JSONObject(FileUtils.readString(existing.getConfigFile())));
+                container = existing;
+            } catch (JSONException | RuntimeException error) {
+                Log.e("ContainerManager", "Cannot open the existing PC VR prefix", error);
             }
         }
-   
-        return result;
     }
 
-    public Container getContainerForShortcut(Shortcut shortcut) {
-        // Search for the container by its ID
-        for (Container container : containers) {
-            if (container.id == shortcut.getContainerId()) {
-                return container;
-            }
-        }
-        return null;  // Return null if no matching container is found
+    public Context getContext() { return context; }
+    public Container getContainerById(int id) { return id == 1 ? container : null; }
+    public int getNextContainerId() { return 1; }
+
+    public void activateContainer(Container selected) {
+        if (selected != container) throw new IllegalArgumentException("Invalid PC VR container");
+        File link = new File(home.getParentFile(), ImageFs.USER);
+        if (link.isDirectory() && !FileUtils.isSymlink(link))
+            throw new IllegalStateException("Cannot replace the home directory");
+        FileUtils.symlink(home.getName(), link.getAbsolutePath());
+        if (!link.isDirectory()) throw new IllegalStateException("Cannot activate the PC VR container");
     }
 
-    /**
-     * Lists container images bundled into the APK under assets/containers/. Any .tzst (zstd) or
-     * .txz (xz) file placed there at build time is picked up automatically — the filename is not
-     * fixed, so multiple bundled images can coexist.
-     */
-    public ArrayList<String> listBundledContainerAssets() {
-        ArrayList<String> result = new ArrayList<>();
+    public Container createContainer(JSONObject data, File proton, InputStream prefix,
+                                     BooleanSupplier keepGoing) throws IOException, JSONException {
+        if (home.exists() || FileUtils.isSymlink(home))
+            throw new IOException("Cannot open the existing headset runtime. Your saves have been kept.");
+        File stage = new File(home.getParentFile(), ".prefix.install");
+        if (stage.exists() && !FileUtils.delete(stage)) throw new IOException("Cannot clear incomplete prefix.");
+        Files.createDirectories(stage.toPath());
         try {
-            AssetManager assets = context.getAssets();
-            String[] files = assets.list(BUNDLED_CONTAINERS_ASSET_DIR);
-            if (files != null) {
-                for (String file : files) {
-                    String lower = file.toLowerCase();
-                    if (lower.endsWith(".tzst") || lower.endsWith(".txz")) result.add(file);
-                }
-            }
-        } catch (IOException e) {
-            Log.e("ContainerManager", "Failed to list bundled container assets", e);
-        }
-        Collections.sort(result);
-        return result;
-    }
-
-    /**
-     * Imports a container image bundled in assets/containers/&lt;assetFileName&gt; (as listed by
-     * {@link #listBundledContainerAssets()}). Same format/behavior as
-     * {@link #importContainerFromArchive}, just sourced from the APK's assets instead of a file
-     * the user picked. The callback reports success/failure on the UI thread.
-     */
-    public void importContainerFromAsset(String assetFileName, Callback<Boolean> callback) {
-        Executors.newSingleThreadExecutor().execute(() -> {
-            boolean ok = doImportContainerAsset(assetFileName);
-            if (callback != null) runOnUiThread(() -> callback.call(ok));
-        });
-    }
-
-    private boolean doImportContainerAsset(String assetFileName) {
-        File extractDir = null;
-        try {
-            if (assetFileName == null || assetFileName.isEmpty()) {
-                Log.e("ContainerManager", "No bundled container asset specified for import");
-                return false;
-            }
-            String assetPath = BUNDLED_CONTAINERS_ASSET_DIR + "/" + assetFileName;
-
-            extractDir = new File(context.getCacheDir(), "container_import_" + System.currentTimeMillis());
-            if (!extractDir.mkdirs()) {
-                Log.e("ContainerManager", "Failed to create temp extract dir: " + extractDir.getPath());
-                return false;
-            }
-
-            // Guess the compressor from the extension, then fall back to the other one — mirrors
-            // doImportContainerArchive's tolerance for a mislabeled/renamed file.
-            TarCompressorUtils.Type guessedType = assetFileName.toLowerCase().endsWith(".txz")
-                    ? TarCompressorUtils.Type.XZ : TarCompressorUtils.Type.ZSTD;
-            TarCompressorUtils.Type fallbackType = guessedType == TarCompressorUtils.Type.ZSTD
-                    ? TarCompressorUtils.Type.XZ : TarCompressorUtils.Type.ZSTD;
-
-            boolean extracted = TarCompressorUtils.extract(guessedType, context, assetPath, extractDir);
-            if (!extracted) extracted = TarCompressorUtils.extract(fallbackType, context, assetPath, extractDir);
-            if (!extracted) {
-                Log.e("ContainerManager", "Failed to extract bundled container asset: " + assetPath);
-                return false;
-            }
-
-            File sourceDir = resolveImportedContainerDir(extractDir);
-            if (!new File(sourceDir, ".container").isFile())
-                Log.w("ContainerManager", "Bundled container asset has no .container at " + sourceDir.getPath() + " — image may be incomplete");
-
-            int newContainerId = getNextContainerId();
-            File newContainerDir = new File(homeDir, ImageFs.USER + "-" + newContainerId);
-            if (newContainerDir.exists()) {
-                Log.e("ContainerManager", "Container directory already exists: " + newContainerDir.getPath());
-                return false;
-            }
-
-            if (!sourceDir.renameTo(newContainerDir)) {
-                Log.w("ContainerManager", "Move failed; falling back to copy for: " + newContainerDir.getPath());
-                if (!newContainerDir.mkdirs()
-                        || !FileUtils.copy(sourceDir, newContainerDir, file -> FileUtils.chmod(file, 0771))) {
-                    FileUtils.delete(newContainerDir);
-                    Log.e("ContainerManager", "Failed to place bundled container at: " + newContainerDir.getPath());
-                    return false;
-                }
-            }
-
-            String fallbackName = assetFileName.replaceAll("\\.(tzst|txz)$", "");
-            boolean ok = registerImportedContainer(newContainerId, newContainerDir, fallbackName);
-            if (ok) Log.d("ContainerManager", "Bundled container imported from asset: " + assetPath);
-            return ok;
-        } catch (Exception e) {
-            Log.e("ContainerManager", "Failed to import bundled container asset: " + assetFileName, e);
-            return false;
+            Container next = new Container(1, this);
+            next.setRootDir(stage);
+            next.loadData(data);
+            next.setWineVersion(data.getString("wineVersion"));
+            if (!TarCompressorUtils.extract(TarCompressorUtils.Type.ZSTD, prefix, stage))
+                throw new IOException("Could not unpack the PC VR prefix. Check free space.");
+            File windows = new File(stage, ".wine/drive_c/windows");
+            installLibraries(proton, "aarch64-windows", new File(windows, "system32"), keepGoing);
+            installLibraries(proton, "i386-windows", new File(windows, "syswow64"), keepGoing);
+            next.saveData();
+            if (!next.getConfigFile().isFile()) throw new IOException("Could not save headset settings.");
+            Files.move(stage.toPath(), home.toPath(), StandardCopyOption.ATOMIC_MOVE);
+            next.setRootDir(home);
+            container = next;
+            return next;
         } finally {
-            if (extractDir != null) FileUtils.delete(extractDir);
+            if (stage.exists()) FileUtils.delete(stage);
         }
     }
 
-    public void importContainer(File importDir, Runnable callback) {
-        Executors.newSingleThreadExecutor().execute(() -> {
-            doImportContainerDir(importDir);
-            if (callback != null) callback.run();
-        });
-    }
-
-    /**
-     * Synchronously imports a container from an exported container directory, preserving its saved
-     * configuration. Returns true on success. Runs on the calling thread (callers handle threading).
-     */
-    private boolean doImportContainerDir(File importDir) {
-        try {
-            if (importDir == null || !importDir.exists() || !importDir.isDirectory()) {
-                Log.e("ContainerManager", "Invalid container directory for import: " + (importDir != null ? importDir.getPath() : "null"));
-                return false;
-            }
-
-            // Get the next container ID and target directory.
-            int newContainerId = getNextContainerId();
-            String newContainerName = ImageFs.USER + "-" + newContainerId;
-            File newContainerDir = new File(homeDir, newContainerName);
-
-            if (newContainerDir.exists()) {
-                Log.e("ContainerManager", "Container directory already exists: " + newContainerDir.getPath());
-                return false;
-            }
-
-            if (!newContainerDir.mkdirs()) {
-                Log.e("ContainerManager", "Failed to create directory: " + newContainerDir.getPath());
-                return false;
-            }
-
-            // Copy the files from the import directory to the new container directory.
-            // Note: this drops symlinks (FileUtils.copy skips them); fine for plain folder backups,
-            // since per-launch setup rebuilds dosdevices. Archive imports use move() to keep symlinks.
-            if (!FileUtils.copy(importDir, newContainerDir, file -> FileUtils.chmod(file, 0771))) {
-                FileUtils.delete(newContainerDir);
-                Log.e("ContainerManager", "Failed to copy container files to: " + newContainerDir.getPath());
-                return false;
-            }
-
-            boolean ok = registerImportedContainer(newContainerId, newContainerDir, importDir.getName());
-            if (ok) Log.d("ContainerManager", "Container imported successfully to: " + newContainerDir.getPath());
-            return ok;
-        } catch (Exception e) {
-            Log.e("ContainerManager", "Failed to import container from: " + (importDir != null ? importDir.getPath() : "null"), e);
-            return false;
-        }
-    }
-
-    /**
-     * Registers an already-placed container directory (home/xuser-&lt;newId&gt;) as a Container,
-     * restoring its saved configuration.
-     */
-    private boolean registerImportedContainer(int newId, File containerDir, String fallbackName) {
-        Container newContainer = new Container(newId, this);
-        newContainer.setRootDir(containerDir);
-
-        // The import chmods every file to 0771, which makes the captured wineserver runtime dir
-        // group/other-accessible. wineserver then refuses to start ("must not be accessible by other
-        // users") and the container hangs. It's a throwaway runtime dir, so delete it — wineserver
-        // recreates it with the correct 0700 perms on launch.
-        FileUtils.delete(new File(containerDir, ".wine/.wineserver"));
-
-        // Preserve the imported container's configuration (name, wine version, drivers, env vars,
-        // etc.) from its .container file. The container id is final and stays fixed at newId, so
-        // loadData only restores the settings.
-        boolean configRestored = false;
-        File configFile = newContainer.getConfigFile();
-        if (configFile.isFile()) {
+    private static void installLibraries(File proton, String arch, File destination,
+                                         BooleanSupplier keepGoing) throws IOException {
+        File source = new File(proton, "lib/wine/" + arch);
+        File[] files = source.listFiles(File::isFile);
+        if (files == null || files.length == 0) throw new IOException("Missing Proton libraries for " + arch);
+        Files.createDirectories(destination.toPath());
+        for (File file : files) {
+            if (!keepGoing.getAsBoolean()) throw new IOException("Runtime preparation cancelled.");
+            String name = file.getName();
+            Path dest = destination.toPath().resolve(name);
+            if (Files.exists(dest)) continue;
+            if (name.equals("iexplore.exe") && arch.equals("aarch64-windows"))
+                file = new File(proton, "lib/wine/i386-windows/iexplore.exe");
+            // Android can disallow hard links even inside private storage.
+            // Keep one copy of each PE file. Both the staging directory and
+            // the published prefix have the same depth in the image.
             try {
-                String configStr = FileUtils.readString(configFile);
-                if (configStr != null && !configStr.isEmpty()) {
-                    newContainer.loadData(new JSONObject(configStr));
-                    configRestored = true;
-                }
-            } catch (JSONException e) {
-                Log.w("ContainerManager", "Imported container has an invalid .container config; using defaults", e);
+                Files.createSymbolicLink(dest, dest.getParent().relativize(file.toPath()));
+            } catch (IOException | UnsupportedOperationException cannotLink) {
+                Files.copy(file.toPath(), dest);
             }
         }
-        if (!configRestored) newContainer.setName(fallbackName);
-
-        // An imported prefix was set up on another install/device. Clear the "already applied"
-        // environment markers so the first launch re-runs first-boot setup (graphics wrapper +
-        // extra libs, DXVK, ddraw, wincomponents) for THIS device — exactly like a freshly created
-        // container. This is additive: it does not touch the installed Windows-side content (the
-        // registry, Program Files, etc.), only the Winlator-managed environment.
-        newContainer.putExtra("appVersion", null);            // -> firstTimeBoot == true on next launch
-        newContainer.putExtra("dxwrapper", null);             // -> re-extract DXVK DLLs
-        newContainer.putExtra("ddrawrapper", null);           // -> re-extract ddraw wrapper
-        newContainer.putExtra("lastInstalledMainWrapper", null); // -> re-extract graphics wrapper
-        newContainer.putExtra("wincomponents", null);         // -> reinstall win components
-
-        newContainer.saveData();
-        containers.add(newContainer);
-        maxContainerId++;
-        return true;
     }
-
-    /**
-     * Imports a container from a single compressed archive (a .tzst/zstd or .txz/xz tarball of an
-     * exported container directory), extracting it and preserving the container's saved
-     * configuration. The callback reports success/failure on the UI thread.
-     */
-    public void importContainerFromArchive(File archiveFile, Callback<Boolean> callback) {
-        Executors.newSingleThreadExecutor().execute(() -> {
-            boolean ok = doImportContainerArchive(archiveFile);
-            if (callback != null) runOnUiThread(() -> callback.call(ok));
-        });
-    }
-
-    /**
-     * Synchronously extracts a container archive to a scratch directory and imports it. Returns true
-     * on success. Runs on the calling thread (callers handle threading).
-     */
-    private boolean doImportContainerArchive(File archiveFile) {
-        File extractDir = null;
-        try {
-            if (archiveFile == null || !archiveFile.isFile()) {
-                Log.e("ContainerManager", "Invalid container archive: " + (archiveFile != null ? archiveFile.getPath() : "null"));
-                return false;
-            }
-
-            // Extract to a scratch directory in the cache. Try zstd first, then xz.
-            extractDir = new File(context.getCacheDir(), "container_import_" + System.currentTimeMillis());
-            if (!extractDir.mkdirs()) {
-                Log.e("ContainerManager", "Failed to create temp extract dir: " + extractDir.getPath());
-                return false;
-            }
-
-            boolean extracted = TarCompressorUtils.extract(TarCompressorUtils.Type.ZSTD, archiveFile, extractDir);
-            if (!extracted) extracted = TarCompressorUtils.extract(TarCompressorUtils.Type.XZ, archiveFile, extractDir);
-            if (!extracted) {
-                Log.e("ContainerManager", "Failed to extract container archive: " + archiveFile.getPath());
-                return false;
-            }
-
-            // The archive may wrap the container in a single top-level folder (e.g. xuser-N/).
-            File sourceDir = resolveImportedContainerDir(extractDir);
-            if (!new File(sourceDir, ".container").isFile())
-                Log.w("ContainerManager", "Imported archive has no .container at " + sourceDir.getPath() + " — image may be incomplete");
-
-            int newContainerId = getNextContainerId();
-            File newContainerDir = new File(homeDir, ImageFs.USER + "-" + newContainerId);
-            if (newContainerDir.exists()) {
-                Log.e("ContainerManager", "Container directory already exists: " + newContainerDir.getPath());
-                return false;
-            }
-
-            // Move the extracted tree into place. A rename preserves symlinks (FileUtils.copy drops
-            // them) and avoids a second full copy of the prefix. Cache and files share /data, so the
-            // rename stays on one filesystem; fall back to copy only if that ever fails.
-            if (!sourceDir.renameTo(newContainerDir)) {
-                Log.w("ContainerManager", "Move failed; falling back to copy for: " + newContainerDir.getPath());
-                if (!newContainerDir.mkdirs()
-                        || !FileUtils.copy(sourceDir, newContainerDir, file -> FileUtils.chmod(file, 0771))) {
-                    FileUtils.delete(newContainerDir);
-                    Log.e("ContainerManager", "Failed to place imported container at: " + newContainerDir.getPath());
-                    return false;
-                }
-            }
-
-            boolean ok = registerImportedContainer(newContainerId, newContainerDir, sourceDir.getName());
-            if (ok) Log.d("ContainerManager", "Container imported from archive to: " + newContainerDir.getPath());
-            return ok;
-        } catch (Exception e) {
-            Log.e("ContainerManager", "Failed to import container from archive: " + (archiveFile != null ? archiveFile.getPath() : "null"), e);
-            return false;
-        } finally {
-            if (extractDir != null) FileUtils.delete(extractDir);
-        }
-    }
-
-    /**
-     * Resolves the actual container directory inside a freshly extracted archive. Handles archives
-     * that wrap everything in a single top-level folder as well as archives extracted flat.
-     */
-    private File resolveImportedContainerDir(File extractDir) {
-        // The extraction root is itself a container.
-        if (new File(extractDir, ".container").isFile()) return extractDir;
-
-        // Otherwise look for a single wrapping directory (the common case for compressed exports).
-        File[] entries = extractDir.listFiles();
-        if (entries != null) {
-            File onlyDir = null;
-            int dirCount = 0;
-            for (File entry : entries) {
-                if (entry.isDirectory()) {
-                    onlyDir = entry;
-                    dirCount++;
-                }
-            }
-            if (dirCount == 1 && onlyDir != null) return onlyDir;
-        }
-
-        // Fall back to the extraction root.
-        return extractDir;
-    }
-
-    public void exportContainer(Container container, Runnable callback) {
-        Executors.newSingleThreadExecutor().execute(() -> {
-            try {
-                // Create the export directory path
-                File exportDir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Winlator/Backups/Containers");
-
-                if (!exportDir.exists() && !exportDir.mkdirs()) {
-                    Log.e("ContainerManager", "Failed to create export directory: " + exportDir.getPath());
-                    runOnUiThread(() -> callback.run()); // Close the preloader dialog
-                    return;
-                }
-
-                File containerDir = container.getRootDir();
-                File destinationDir = new File(exportDir, containerDir.getName());
-
-                if (destinationDir.exists()) {
-                    Log.e("ContainerManager", "Export directory already exists: " + destinationDir.getPath());
-                    runOnUiThread(() -> callback.run()); // Close the preloader dialog
-                    return;
-                }
-
-                if (!destinationDir.mkdirs()) {
-                    Log.e("ContainerManager", "Failed to create directory: " + destinationDir.getPath());
-                    runOnUiThread(() -> callback.run()); // Close the preloader dialog
-                    return;
-                }
-
-                if (!FileUtils.copy(containerDir, destinationDir, file -> FileUtils.chmod(file, 0771))) {
-                    Log.e("ContainerManager", "Failed to export some container files to: " + destinationDir.getPath());
-                    FileUtils.delete(destinationDir); // Optional: Delete partially copied directory
-                }
-
-                Log.d("ContainerManager", "Container exported successfully to: " + destinationDir.getPath());
-            } catch (Exception e) {
-                Log.e("ContainerManager", "Failed to export container: " + container.getName(), e);
-            } finally {
-                runOnUiThread(callback); // Ensure the callback runs and preloader dialog closes
-            }
-        });
-    }
-
-    /**
-     * Exports a container as a single compressed .tzst image (the same format consumed by
-     * {@link #importContainerFromArchive}). This is the artifact used to produce the prebuilt
-     * "golden" images: set a container up, export it here, then host the resulting file.
-     *
-     * The image is written to Downloads/Winlator/Backups/Containers/&lt;name&gt;.tzst. The callback is
-     * delivered on the UI thread with the produced file, or null on failure.
-     */
-    public void exportContainerAsImage(Container container, Callback<File> callback) {
-        Executors.newSingleThreadExecutor().execute(() -> {
-            File result = null;
-            try {
-                File exportDir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Winlator/Backups/Containers");
-                if (!exportDir.exists() && !exportDir.mkdirs()) {
-                    Log.e("ContainerManager", "Failed to create export directory: " + exportDir.getPath());
-                } else {
-                    String safeName = container.getName().replaceAll("[^a-zA-Z0-9._-]", "_");
-                    File imageFile = new File(exportDir, safeName + ".tzst");
-                    if (imageFile.exists()) FileUtils.delete(imageFile);
-
-                    // Compresses the whole container directory (config + prefix), so the .container
-                    // settings travel with the image and are restored on import.
-                    TarCompressorUtils.compress(TarCompressorUtils.Type.ZSTD, container.getRootDir(), imageFile,
-                            9);
-
-                    if (imageFile.isFile() && imageFile.length() > 0) {
-                        result = imageFile;
-                        Log.d("ContainerManager", "Container image exported to: " + imageFile.getPath());
-                    } else {
-                        Log.e("ContainerManager", "Container image export produced no file: " + imageFile.getPath());
-                    }
-                }
-            } catch (Exception e) {
-                Log.e("ContainerManager", "Failed to export container image: " + container.getName(), e);
-            }
-            final File finalResult = result;
-            runOnUiThread(() -> callback.call(finalResult));
-        });
-    }
-
-    // Utility method to run on UI thread
-    private void runOnUiThread(Runnable action) {
-        new Handler(Looper.getMainLooper()).post(action);
-    }
-
-
-
 }

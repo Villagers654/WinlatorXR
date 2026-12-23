@@ -1,7 +1,6 @@
 package com.winlator.cmod.xenvironment.components;
 
 import android.content.Context;
-import android.os.Process;
 
 import com.winlator.cmod.core.AppUtils;
 import com.winlator.cmod.core.FileUtils;
@@ -14,32 +13,25 @@ import java.util.ArrayList;
 
 public class PulseAudioComponent extends EnvironmentComponent {
     private final UnixSocketConfig socketConfig;
-    private static int pid = -1;
-    private static final Object lock = new Object();
+    private Process process;
 
     public PulseAudioComponent(UnixSocketConfig socketConfig) {
         this.socketConfig = socketConfig;
     }
 
     @Override
-    public void start() {
-        synchronized (lock) {
-            stop();
-            pid = execPulseAudio();
-        }
+    public synchronized void start() {
+        stop();
+        process = execPulseAudio();
     }
 
     @Override
-    public void stop() {
-        synchronized (lock) {
-            if (pid != -1) {
-                Process.killProcess(pid);
-                pid = -1;
-            }
-        }
+    public synchronized void stop() {
+        if (process != null) process.destroyForcibly();
+        process = null;
     }
-    
-    private int execPulseAudio() {
+
+    private Process execPulseAudio() {
         Context context = environment.getContext();
         File workingDir = new File(context.getFilesDir(), "/pulseaudio");
         if (!workingDir.isDirectory()) {
@@ -73,6 +65,6 @@ public class PulseAudioComponent extends EnvironmentComponent {
         command += " --use-pid-file=false";
         command += " --exit-idle-time=-1";
 
-        return ProcessHelper.exec(command, envVars.toArray(new String[0]), workingDir);
+        return ProcessHelper.start(command, envVars.toArray(new String[0]), workingDir);
     }
 }

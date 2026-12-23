@@ -6,18 +6,15 @@ import android.util.Log;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
-import java.io.FilenameFilter;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
-import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.Executors;
 
 public abstract class ProcessHelper {
-    public static final boolean PRINT_DEBUG = true; // FIXME change to false
     private static final ArrayList<Callback<String>> debugCallbacks = new ArrayList<>();
     private static final byte SIGCONT = 18;
     private static final byte SIGSTOP = 19;
@@ -62,59 +59,32 @@ public abstract class ProcessHelper {
         }
     }
 
-    public static int exec(String command) {
-        return exec(command, null);
-    }
-
-    public static int exec(String command, String[] envp) {
-        return exec(command, envp, null);
-    }
-
-    public static int exec(String command, String[] envp, File workingDir) {
-        return exec(command, envp, workingDir, null);
-    }
-
-    public static int exec(String command, String[] envp, File workingDir, Callback<Integer> terminationCallback) {
-        Log.d("ProcessHelper", "env: " + Arrays.toString(envp) + "\ncmd: " + command);
-
-        // Store env vars for future use
-        EnvironmentManager.setEnvVars(envp);
-
-        int pid = -1;
+    // Keep the Process handle. Android does not expose the private pid field
+    // to apps targeting recent SDKs, and a stale numeric pid can be reused.
+    public static java.lang.Process start(String command, String[] environment, File directory) {
+        ProcessBuilder builder = new ProcessBuilder(splitCommand(command)).directory(directory);
+        for (String entry : environment) {
+            int split = entry.indexOf('=');
+            if (split > 0) builder.environment().put(entry.substring(0, split), entry.substring(split + 1));
+        }
+        boolean capture;
+        synchronized (debugCallbacks) {
+            capture = !debugCallbacks.isEmpty();
+        }
+        if (!capture) {
+            builder.redirectError(new File("/dev/null"));
+            builder.redirectOutput(new File("/dev/null"));
+        }
         try {
-            Log.d("ProcessHelper", "Splitting command: " + command);
-            String[] splitCommand = splitCommand(command);
-            Log.d("ProcessHelper", "Split command result: " + Arrays.toString(splitCommand));
-            Log.d("ProcessHelper", "Starting process...");
-            ProcessBuilder pb = new ProcessBuilder(splitCommand);
-            pb.directory(workingDir);
-            pb.environment().putAll(EnvironmentManager.getEnvVars());
-            if (debugCallbacks.isEmpty()) {
-                File null_file = new File("/dev/null");
-                pb.redirectError(null_file);
-                pb.redirectOutput(null_file);
-            }
-            //java.lang.Process process = Runtime.getRuntime().exec(splitCommand, envp, workingDir);
-            java.lang.Process process = pb.start();
-
-            // Accessing hidden field
-            Log.d("ProcessHelper", "Accessing hidden field to get PID");
-            Field pidField = process.getClass().getDeclaredField("pid");
-            pidField.setAccessible(true);
-            pid = pidField.getInt(process);
-            pidField.setAccessible(false);
-            Log.d("ProcessHelper", "Process started with pid: " + pid);
-
-            if (!debugCallbacks.isEmpty()) {
+            java.lang.Process process = builder.start();
+            if (capture) {
                 createDebugThread(process.getInputStream());
                 createDebugThread(process.getErrorStream());
             }
-
+            return process;
+        } catch (IOException failure) {
+            throw new IllegalStateException("Could not start the PC VR runtime", failure);
         }
-        catch (Exception e) {
-            Log.e("ProcessHelper", "Error executing command: " + command, e);
-        }
-        return pid;
     }
 
     private static void createDebugThread(final InputStream inputStream) {
@@ -122,7 +92,6 @@ public abstract class ProcessHelper {
             try (BufferedReader reader = new BufferedReader(new InputStreamReader(inputStream))) {
                 String line;
                 while ((line = reader.readLine()) != null) {
-                    if (PRINT_DEBUG) System.out.println(line);
                     synchronized (debugCallbacks) {
                         if (!debugCallbacks.isEmpty()) {
                             for (Callback<String> callback : debugCallbacks) callback.call(line);
@@ -240,31 +209,25 @@ public abstract class ProcessHelper {
         return affinityMask;
     }
 
-    public static ArrayList<String> listRunningWineProcesses(){
-        File proc = new File("/proc");
-        String[] filters = {"wine", "exe"};
-        String[] allPids;
-        ArrayList<String> filteredPids = new ArrayList<String>();
-        List<String> filterList = Arrays.asList(filters);
-        allPids = proc.list(new FilenameFilter(){
-            public boolean accept(File proc, String filename){
-                return new File(proc, filename).isDirectory() && filename.matches("[0-9]+");
-            }
-        });
-
-        for (int index = 0; index < allPids.length; index++){
-            String data = "";
+    public static ArrayList<String> listRunningWineProcesses() {
+        ArrayList<String> pids = new ArrayList<>();
+        File[] entries = new File("/proc").listFiles();
+        if (entries == null) return pids;
+        for (File entry : entries) {
+            String pid = entry.getName();
+            if (pid.isEmpty() || !Character.isDigit(pid.charAt(0))) continue;
             try {
-                FileInputStream fr = new FileInputStream(proc + "/" + allPids[index] + "/stat");
-                BufferedReader br = new BufferedReader(new InputStreamReader(fr));
-                data = br.readLine();
-            }
-            catch (IOException e) {}
-            for (String filter : filterList) {
-                if (data.contains(filter))
-                    filteredPids.add(allPids[index]);
+                if (android.system.Os.stat(entry.getPath()).st_uid != Process.myUid()) continue;
+                try (BufferedReader reader = new BufferedReader(new InputStreamReader(
+                        new FileInputStream(new File(entry, "comm"))))) {
+                    String name = reader.readLine();
+                    if (name != null && (name.startsWith("wine") || name.startsWith("libwine")
+                            || name.endsWith(".exe"))) pids.add(pid);
+                }
+            } catch (IOException | android.system.ErrnoException gone) {
+                // The process can exit between listing /proc and opening comm.
             }
         }
-        return filteredPids;
+        return pids;
     }
 }

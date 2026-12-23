@@ -163,33 +163,40 @@ public abstract class TarCompressorUtils {
         if (source == null) return false;
         try (InputStream inStream = getCompressorInputStream(type, source);
              ArchiveInputStream tar = new TarArchiveInputStream(inStream)) {
+            // The system image contains thousands of small files. Reuse
+            // one copy buffer instead of allocating two for every member.
+            byte[] buffer = new byte[StreamUtils.BUFFER_SIZE];
             TarArchiveEntry entry;
             while ((entry = (TarArchiveEntry)tar.getNextEntry()) != null) {
-                if (!tar.canReadEntryData(entry)) continue;
+                if (!tar.canReadEntryData(entry)) return false;
                 File file = new File(destination, entry.getName());
+                if (!file.toPath().normalize().startsWith(destination.toPath())) return false;
 
                 if (onExtractFileListener != null) {
                     file = onExtractFileListener.onExtractFile(file, entry.getSize());
                     if (file == null) continue;
                 }
 
-                if (entry.isDirectory()) {
-                    if (!file.isDirectory()) file.mkdirs();
-                }
-                else {
+                // Compact archives may retain a notice without an explicit
+                // directory entry for every parent.
+                File directory = entry.isDirectory() ? file : file.getParentFile();
+                if (!directory.isDirectory() && !directory.mkdirs())
+                    throw new IOException("Could not create " + directory);
+                if (!entry.isDirectory()) {
+                    // DXVK and other overlays must not truncate a shared Proton binary.
+                    java.nio.file.Files.deleteIfExists(file.toPath());
                     if (entry.isSymbolicLink()) {
-                        FileUtils.symlink(entry.getLinkName(), file.getAbsolutePath());
-                    }
-                    else {
-                        try (BufferedOutputStream outStream = new BufferedOutputStream(new FileOutputStream(file), StreamUtils.BUFFER_SIZE)) {
-                            if (!StreamUtils.copy(tar, outStream)) return false;
+                        java.nio.file.Files.createSymbolicLink(file.toPath(), new File(entry.getLinkName()).toPath());
+                    } else {
+                        try (OutputStream out = new FileOutputStream(file)) {
+                            int count;
+                            while ((count = tar.read(buffer)) != -1) out.write(buffer, 0, count);
                         }
                     }
                 }
 
-                FileUtils.chmod(file, 0771);
+                if (!entry.isSymbolicLink()) FileUtils.chmod(file, 0771);
             }
-            tar.close();
             return true;
         }
         catch (IOException e) {

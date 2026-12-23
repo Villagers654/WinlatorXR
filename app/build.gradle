@@ -16,7 +16,7 @@ android {
     defaultConfig {
         applicationId providers.gradleProperty('hostId').getOrElse('com.winlator.cmod')
         minSdk 29
-        targetSdk 28
+        targetSdk 36
         versionName providers.gradleProperty('hostVersion').getOrElse('dawn-42')
         versionCode providers.gradleProperty('hostVersionCode').getOrElse('24').toInteger()
         ndk { abiFilters 'arm64-v8a' }
@@ -29,12 +29,15 @@ android {
                 // No standalone launcher, user-managed containers, stores or editors.
                 exclude '**/store/**', '**/saves/**', '**/settings/**', '**/tour/**',
                         '**/cmod/*Fragment.java', '**/MainActivity.java', '**/TerminalActivity.java',
-                        '**/audio/Midi*.java', '**/container/ShortcutCreator.java',
+                        '**/audio/Midi*.java', '**/xenvironment/components/GlibcProgramLauncherComponent.java',
+                        '**/xenvironment/components/GuestProgramLauncherComponent.java', '**/core/WineRequestHandler.java',
+                        '**/core/EnvironmentManager.java', '**/container/ShortcutCreator.java',
                         '**/container/Game*.java', '**/container/ShortcutSource.java', '**/container/ZDriveGames.java',
                         '**/contentdialog/Save*.java', '**/contentdialog/ShortcutSettingsDialog.java',
                         '**/contentdialog/ContentInfoDialog.java', '**/contentdialog/ContentUntrustedDialog.java', '**/contentdialog/ImportGroupDialog.java',
                         '**/contents/ApkUpdate.java', '**/contents/*Installer.java',
                         '**/contents/Downloader.java', '**/contents/VrContentUpdates.java',
+                        '**/container/ShortcutProfile.java', '**/core/LaunchReport.java',
                         '**/core/GuestScriptRunner.java', '**/core/DxvkProbeRunner.java',
                         '**/core/Zip*.java', '**/core/WinlatorFilesProvider.java',
                         '**/widget/ImagePickerView.java', '**/widget/WinetricksFloatingView.java',

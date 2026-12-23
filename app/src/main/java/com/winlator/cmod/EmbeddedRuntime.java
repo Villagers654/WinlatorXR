@@ -33,6 +33,8 @@ public final class EmbeddedRuntime {
     private static final String PROTON = "Proton-11.0-2-arm64ec-7";
     public static final String SESSION = "com.winlator.xr.SESSION";
     public static final int STARTED = 1;
+    public static final int FINISH = 2;
+    public static final String CONTROL = "com.winlator.xr.CONTROL";
 
     private EmbeddedRuntime() {}
 
@@ -40,10 +42,13 @@ public final class EmbeddedRuntime {
         return new File(ImageFs.find(context).getRootDir(), "home/xuser-1/.wine/drive_c");
     }
 
-    public static Intent launch(Context context, File shortcut, ResultReceiver receiver) {
+    public static Intent launch(Context context, String game, String executable,
+                                String arguments, boolean direct, ResultReceiver receiver) {
         return new Intent(context, XrDevice.getRuntime())
-                .putExtra("container_id", 1)
-                .putExtra("shortcut_path", shortcut.getAbsolutePath())
+                .putExtra("game", game)
+                .putExtra("executable", executable)
+                .putExtra("arguments", arguments)
+                .putExtra("direct", direct)
                 .putExtra(SESSION, receiver)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
     }
@@ -61,14 +66,11 @@ public final class EmbeddedRuntime {
             install(app, contents, "OpenComposite_v25", "OpenComposite-OpenComposite_v25-25", keepGoing);
             install(app, contents, "proton-11.0-2-arm64ec-wxr-vr", PROTON, keepGoing);
             check(keepGoing);
+            File proton = ContentsManager.getInstallDir(app, contents.getProfileByEntryName(PROTON));
+            linkPrograms(app, proton);
             ContainerManager manager = new ContainerManager(app);
             Container container = manager.getContainerById(1);
             if (container == null) {
-                // Keep an interrupted or unreadable prefix available for recovery.
-                Path home = new File(image.getRootDir(), "home/xuser-1").toPath();
-                if (Files.exists(home)) {
-                    Files.move(home, home.resolveSibling("recovery-" + System.currentTimeMillis()));
-                }
                 JSONObject data = new JSONObject()
                         .put("name", "PC VR").put("wineVersion", PROTON).put("drives", "")
                         .put("emulator", Container.DEFAULT_EMULATOR)
@@ -79,18 +81,42 @@ public final class EmbeddedRuntime {
                         .put("graphicsDriverConfig", Container.defaultGraphicsDriverConfig(DefaultVersion.PROTON11_WRAPPER))
                         .put("fexcoreVersion", DefaultVersion.PROTON11_FEXCORE)
                         .put("envVars", DefaultVersion.PROTON11_ENV_VARS);
-                container = manager.createContainer(data, contents);
+                try (InputStream prefix = asset(app, "prefix.tzst", keepGoing)) {
+                    container = manager.createContainer(data, proton, prefix, keepGoing);
+                }
             }
             File drive = drive(app);
+            File expected = new File(app.getFilesDir().getCanonicalFile(), "imagefs/home/xuser-1/.wine/drive_c");
             if (container == null || container.id != 1 || !container.getConfigFile().isFile()
                     || !PROTON.equals(container.getWineVersion()) || !drive.isDirectory()
-                    || !drive.getCanonicalFile().equals(drive.getAbsoluteFile()))
+                    || !drive.getCanonicalFile().equals(expected))
                 throw new IOException("Could not prepare drive C. Check free space and retry.");
             check(keepGoing);
             return drive;
         } catch (JSONException | RuntimeException | LinkageError failure) {
             throw new IOException("Could not prepare the headset runtime.", failure);
         }
+    }
+
+    // Android 10+ restricts executing programs in writable app data. Make
+    // Wine's conventional paths point at the copies installed with the APK.
+    // An app update can change nativeLibraryDir without touching the prefix.
+    private static void linkPrograms(Context app, File proton) throws IOException {
+        Path lib = new File(app.getApplicationInfo().nativeLibraryDir).toPath();
+        Path unix = proton.toPath().resolve("lib/wine/aarch64-unix");
+        linkProgram(unix.resolve("wine"), lib.resolve("libwine_loader.so"));
+        linkProgram(unix.resolve("wine-preloader"), lib.resolve("libwine_preloader.so"));
+        linkProgram(proton.toPath().resolve("bin/wineserver"), lib.resolve("libwineserver.so"));
+    }
+
+    private static void linkProgram(Path link, Path installed) throws IOException {
+        if (!Files.isExecutable(installed))
+            throw new IOException("Missing installed runtime program " + installed.getFileName());
+        if (Files.isSymbolicLink(link) && Files.readSymbolicLink(link).equals(installed)) return;
+        Path replacement = link.resolveSibling(link.getFileName() + ".new");
+        Files.deleteIfExists(replacement);
+        Files.createSymbolicLink(replacement, installed);
+        Files.move(replacement, link, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
     }
 
     private static void check(BooleanSupplier keepGoing) throws IOException {

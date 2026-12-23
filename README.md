@@ -24,13 +24,25 @@ processes have the same Android UID. Only launch trusted games.
    The unsigned base APK is written under `hostDir/gradle-build/outputs/apk/release`.
 3. Before alignment and signing, the host adds its native libraries, the CMake
    install tree under `lib/` and the curated game assets under `assets/`.
-   Keep native library extraction enabled. Do not package a second APK.
+   The runtime targets SDK 36. Install the Proton 11 ARM64EC programs
+   `bin/wineserver` and `lib/wine/aarch64-unix/wine-preloader` under
+   `lib/arm64-v8a/` as `libwineserver.so` and `libwine_preloader.so`.
+   The CMake install already includes the host-aware `libwine_loader.so`.
+   Keep native library extraction enabled and preserve the rest of the
+   Proton tree, including both Windows architectures and the NLS tables.
 4. Call `EmbeddedRuntime.prepare` on a worker thread. It streams the signed
    `runtime/imagefs.tzst` and the three `runtime/contents/` archives for
-   Proton 11 ARM64EC, OXRWXR and OpenComposite. It returns the private C drive.
-   Attach the game, then call `EmbeddedRuntime.launch` to make the explicit
-   headset intent. The optional result receiver gets a binder for detecting
-   VR process exit. Only the C drive is mapped by default.
+   Proton 11 ARM64EC, OXRWXR and OpenComposite. Supply the prefix as
+   `runtime/prefix.tzst` with only the C drive mapping. The initial setup
+   shares unchanged Wine libraries through relative symbolic links, with
+   a copy fallback on filesystems that cannot create them. It returns the
+   private C drive. A separate private D mapping holds OXRWXR settings.
+5. Attach the game and call `EmbeddedRuntime.launch` with a stable game ID,
+   a Windows executable path, arguments and the direct transport setting.
+   Launch its explicit intent from the foreground host. The result receiver
+   gets a binder that reports VR process death and a control receiver for
+   requesting shutdown. Launch parameters stay in the private intent.
+   Changes to the in-session XR settings persist per game.
 
 This branch uses the upstream GPL license. Third-party components, guest
 profiles and their distribution terms remain separate. See [LICENSE](LICENSE).

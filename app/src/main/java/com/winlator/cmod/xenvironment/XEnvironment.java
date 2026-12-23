@@ -3,7 +3,6 @@ package com.winlator.cmod.xenvironment;
 import android.content.Context;
 
 import com.winlator.cmod.core.FileUtils;
-import com.winlator.cmod.xenvironment.components.GuestProgramLauncherComponent;
 
 import java.io.File;
 import java.util.ArrayList;
@@ -13,16 +12,6 @@ public class XEnvironment implements Iterable<EnvironmentComponent> {
     private final Context context;
     private final ImageFs imageFs;
     private final ArrayList<EnvironmentComponent> components = new ArrayList<>();
-
-    private boolean winetricksRunning = false;
-
-    public synchronized boolean isWinetricksRunning() {
-        return winetricksRunning;
-    }
-
-    public synchronized void setWinetricksRunning(boolean running) {
-        this.winetricksRunning = running;
-    }
 
     public XEnvironment(Context context, ImageFs imageFs) {
         this.context = context;
@@ -70,15 +59,5 @@ public class XEnvironment implements Iterable<EnvironmentComponent> {
 
     public void stopEnvironmentComponents() {
         for (EnvironmentComponent environmentComponent : this) environmentComponent.stop();
-    }
-
-    public void onPause() {
-        GuestProgramLauncherComponent guestProgramLauncherComponent = getComponent(GuestProgramLauncherComponent.class);
-        if (guestProgramLauncherComponent != null) guestProgramLauncherComponent.suspendProcess();
-    }
-
-    public void onResume() {
-        GuestProgramLauncherComponent guestProgramLauncherComponent = getComponent(GuestProgramLauncherComponent.class);
-        if (guestProgramLauncherComponent != null) guestProgramLauncherComponent.resumeProcess();
     }
 }

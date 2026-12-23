@@ -135,7 +135,7 @@ public class ContentsManager {
             if (profile == null || !expected.equals(getEntryName(profile)))
                 throw new IOException("Unexpected profile for " + expected);
             if (profile.type == ContentProfile.ContentType.CONTENT_TYPE_PROTON) {
-                for (String name : new String[]{"bin/wine", "bin/wineserver", "prefixPack.txz",
+                for (String name : new String[]{"lib/wine/aarch64-unix/ntdll.so", "share/wine/nls/l_intl.nls",
                         "lib/wine/aarch64-unix/wxr_bridge.so"}) {
                     if (!new File(stage, name).isFile()) throw new IOException("Missing " + name);
                 }

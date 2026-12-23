@@ -60,9 +60,14 @@ target_link_libraries(kgsl_turnip_shim PRIVATE log dl)
 add_library(map_merge_shim SHARED winlator/map_merge_shim.c)
 add_library(turnip_compat_shim SHARED winlator/turnip_compat_shim.c)
 
+# The package manager installs executable files from lib/arm64-v8a.
+add_executable(wine_loader winlator/wine_loader.c)
+set_target_properties(wine_loader PROPERTIES OUTPUT_NAME libwine_loader.so ENABLE_EXPORTS TRUE)
+target_link_libraries(wine_loader PRIVATE dl)
+
 # Use one output directory, including for the tools consumed via
 # ApplicationInfo.nativeLibraryDir. Never write to the source checkout.
-install(TARGETS winlator xr openxr_loader evshim kgsl_turnip_shim map_merge_shim
+install(TARGETS wine_loader winlator xr openxr_loader evshim kgsl_turnip_shim map_merge_shim
         turnip_compat_shim libpatchelf_bin.so
         LIBRARY DESTINATION ${ANDROID_ABI} COMPONENT Runtime
         RUNTIME DESTINATION ${ANDROID_ABI} COMPONENT Runtime)

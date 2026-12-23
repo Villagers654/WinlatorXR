@@ -4,63 +4,44 @@ import android.app.Service;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.net.ConnectivityManager;
-import android.os.Process;
+import com.winlator.cmod.xenvironment.EnvironmentComponent;
 import android.util.Log;
 
 import androidx.preference.PreferenceManager;
 
-import com.winlator.cmod.box86_64.Box86_64Preset;
 import com.winlator.cmod.container.Container;
 import com.winlator.cmod.container.Shortcut;
-import com.winlator.cmod.contents.ContentProfile;
-import com.winlator.cmod.contents.ContentsManager;
-import com.winlator.cmod.core.Callback;
 import com.winlator.cmod.core.EnvVars;
 import com.winlator.cmod.core.ProcessHelper;
 import com.winlator.cmod.core.TarCompressorUtils;
 import com.winlator.cmod.core.WineInfo;
 import com.winlator.cmod.inputcontrols.ControllerManager;
 import com.winlator.cmod.xconnector.UnixSocketConfig;
-import com.winlator.cmod.xconnector.XConnectorEpoll;
 import com.winlator.cmod.xenvironment.ImageFs;
 import com.winlator.xr.utils.XrDevice;
 
-import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
-import java.io.InputStreamReader;
 import java.io.RandomAccessFile;
 import java.net.InetAddress;
 import java.util.ArrayList;
 
-public class BionicProgramLauncherComponent extends GuestProgramLauncherComponent {
-    private String guestExecutable;
-    private static int pid = -1;
-    private String[] bindingPaths;
-    private EnvVars envVars;
-    private WineInfo wineInfo;
-    private String box64Preset = Box86_64Preset.DEFAULT;
-    private Callback<Integer> terminationCallback;
-    private static final Object lock = new Object();
-    private boolean wow64Mode = true;
-    private final ContentsManager contentsManager;
-    private final ContentProfile wineProfile;
-    private Container container;
+public final class BionicProgramLauncherComponent extends EnvironmentComponent {
+    private final Container container;
+    private final WineInfo wineInfo;
     private final Shortcut shortcut;
+    private final String guestExecutable;
+    private final EnvVars settings;
+    private Process process;
 
-//    private static SysVSharedMemory shmMgr;
-    private static XConnectorEpoll shmServer;
-    
-    public void setWineInfo(WineInfo wineInfo) {
+    public BionicProgramLauncherComponent(Container container, WineInfo wineInfo, Shortcut shortcut,
+                                          String guestExecutable, EnvVars settings) {
+        this.container = container;
         this.wineInfo = wineInfo;
+        this.shortcut = shortcut;
+        this.guestExecutable = guestExecutable;
+        this.settings = settings;
     }
-    public WineInfo getWineInfo() {
-        return this.wineInfo;
-    }
-
-    public Container getContainer() { return this.container; }
-    public void setContainer(Container container) { this.container = container; }
-
 
     private void installFexCore() {
         String version = container.getFEXCoreVersion();
@@ -75,80 +56,19 @@ public class BionicProgramLauncherComponent extends GuestProgramLauncherComponen
         container.saveData();
     }
 
-    public BionicProgramLauncherComponent(ContentsManager contentsManager, ContentProfile wineProfile, Shortcut shortcut) {
-        this.contentsManager = contentsManager;
-        this.wineProfile = wineProfile;
-        this.shortcut = shortcut;
+    @Override
+    public synchronized void start() {
+        installFexCore();
+        process = execGuestProgram();
     }
 
     @Override
-    public void start() {
-        synchronized (lock) {
-            installFexCore();
-            pid = execGuestProgram();
-        }
+    public synchronized void stop() {
+        if (process != null) process.destroyForcibly();
+        process = null;
     }
 
-    @Override
-    public void stop() {
-        synchronized (lock) {
-            if (pid != -1) {
-                Process.killProcess(pid);
-                pid = -1;
-            }
-        }
-    }
-
-    public Callback<Integer> getTerminationCallback() {
-        return terminationCallback;
-    }
-
-    public void setTerminationCallback(Callback<Integer> terminationCallback) {
-        this.terminationCallback = terminationCallback;
-    }
-
-    public String getGuestExecutable() {
-        return guestExecutable;
-    }
-
-    public void setGuestExecutable(String guestExecutable) {
-        this.guestExecutable = guestExecutable;
-    }
-
-    public boolean isWoW64Mode() {
-        return wow64Mode;
-    }
-
-    public void setWoW64Mode(boolean wow64Mode) {
-        this.wow64Mode = wow64Mode;
-    }
-
-    public String[] getBindingPaths() {
-        return bindingPaths;
-    }
-
-    public void setBindingPaths(String[] bindingPaths) {
-        this.bindingPaths = bindingPaths;
-    }
-
-    public EnvVars getEnvVars() {
-        return envVars;
-    }
-
-    public void setEnvVars(EnvVars envVars) {
-        this.envVars = envVars;
-    }
-
-    public String getBox64Preset() {
-        return box64Preset;
-    }
-
-    public void setBox64Preset(String box64Preset) {
-        this.box64Preset = box64Preset;
-    }
-
-    private int execGuestProgram() {
-
+    private Process execGuestProgram() {
         File padDir = new File(environment.getImageFs().getRootDir(), "tmp");
         // Get the number of enabled players directly from ControllerManager.
         final int enabledPlayerCount = ControllerManager.getInstance().getEnabledPlayerCount();
@@ -168,21 +88,6 @@ public class BionicProgramLauncherComponent extends GuestProgramLauncherComponen
         File rootDir = imageFs.getRootDir();
 
         SharedPreferences preferences = PreferenceManager.getDefaultSharedPreferences(context);
-        boolean openWithAndroidBrowser = preferences.getBoolean("open_with_android_browser", false);
-        boolean shareAndroidClipboard = preferences.getBoolean("share_android_clipboard", false);
-        boolean enablePebLogs = preferences.getBoolean("enable_peb_logs", false);
-
-
-        if (openWithAndroidBrowser)
-            envVars.put("WINE_OPEN_WITH_ANDROID_BROWSER", "1");
-        if (shareAndroidClipboard) {
-            envVars.put("WINE_FROM_ANDROID_CLIPBOARD", "1");
-            envVars.put("WINE_TO_ANDROID_CLIPBOARD", "1");
-        }
-        if (enablePebLogs) {
-            envVars.put("WINE_LOG_PEB_DATA", "1");
-        }
-
         EnvVars envVars = new EnvVars();
 
         // Use the ControllerManager's dynamic count for the environment variable
@@ -195,7 +100,6 @@ public class BionicProgramLauncherComponent extends GuestProgramLauncherComponen
         envVars.put("HOME", imageFs.home_path);
         envVars.put("USER", ImageFs.USER);
         envVars.put("TMPDIR", rootDir.getPath() + "/usr/tmp");
-        envVars.put("XDG_DATA_DIRS", rootDir.getPath() + "/usr/share");
         envVars.put("LD_LIBRARY_PATH", rootDir.getPath() + "/usr/lib" + ":" + "/system/lib64");
         envVars.put("XDG_CONFIG_DIRS", rootDir.getPath() + "/usr/etc/xdg");
         envVars.put("GST_PLUGIN_PATH", rootDir.getPath() + "/usr/lib/gstreamer-1.0");
@@ -270,72 +174,15 @@ public class BionicProgramLauncherComponent extends GuestProgramLauncherComponen
 
         envVars.put("EVSHIM_SHM_NAME", "controller-shm0");
         
-        // Merge any additional environment variables from external sources
-        if (this.envVars != null) {
-            envVars.putAll(this.envVars);
-        }
-
+        envVars.putAll(settings);
         // This runtime always uses the ARM64EC Proton build and FEXCore for
         // both guest architectures. Do not honor an arbitrary host command.
         envVars.put("HODLL", "libwow64fex.dll");
+        // The installed wineserver resolves wine/nls relative to this directory.
+        envVars.put("XDG_DATA_DIRS", imageFs.getWinePath() + "/share");
+        envVars.put("WXR_NTDLL", imageFs.getWinePath() + "/lib/wine/aarch64-unix/ntdll.so");
+        envVars.put("WINESERVER", winePath + "/wineserver");
         String command = winePath + "/" + guestExecutable;
-        return ProcessHelper.exec(command, envVars.toStringArray(), rootDir, (status) -> {
-            synchronized (lock) {
-                pid = -1;
-            }
-            if (!environment.isWinetricksRunning()) {
-                if (terminationCallback != null)
-                    terminationCallback.call(status);
-            }
-        });
-    }
-
-    @Override
-    public void suspendProcess() {
-        synchronized (lock) {
-            if (pid != -1) ProcessHelper.suspendProcess(pid);
-        }
-    }
-
-    public void resumeProcess() {
-        synchronized (lock) {
-            if (pid != -1) ProcessHelper.resumeProcess(pid);
-        }
-    }
-
-    public String execShellCommand(String command) {
-        StringBuilder output = new StringBuilder();
-        EnvVars envVars = new EnvVars();
-        ImageFs imageFs = environment.getImageFs();
-
-        envVars.put("PATH", imageFs.getRootDir().getPath() + "/usr/bin:/usr/local/bin:" + imageFs.getWinePath() + "/bin");
-
-        // Execute the command and capture its output
-        try {
-            java.lang.Process process = Runtime.getRuntime().exec(command, envVars.toStringArray(), imageFs.getRootDir());
-            BufferedReader reader = new BufferedReader(new InputStreamReader(process.getInputStream()));
-            BufferedReader errorReader = new BufferedReader(new InputStreamReader(process.getErrorStream()));
-
-            String line;
-            while ((line = reader.readLine()) != null) {
-                output.append(line).append("\n");
-            }
-            while ((line = errorReader.readLine()) != null) {
-                output.append(line).append("\n");
-            }
-
-            process.waitFor();
-        } catch (Exception e) {
-            output.append("Error: ").append(e.getMessage());
-        }
-
-        return output.toString();
-    }
-
-    public void restartWineServer() {
-        ProcessHelper.terminateAllWineProcesses();
-        pid = execGuestProgram();
-        Log.d("BionicProgramLauncherComponent", "Wine restarted successfully");
-
+        return ProcessHelper.start(command, envVars.toStringArray(), rootDir);
     }
 }

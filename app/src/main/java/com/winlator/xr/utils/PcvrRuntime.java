@@ -248,16 +248,7 @@ public final class PcvrRuntime {
      * written over that file's direct_transport and controller_profile lines; every other line is kept as it was.
      */
     private static void writeConf(Container container, boolean directTransport, String controllerProfile) {
-        File driveD = null;
-        for (String[] drive : container.drivesIterator()) {
-            if (drive[0].equalsIgnoreCase("D")) {
-                driveD = new File(drive[1]);
-                break;
-            }
-        }
-        // Without a D: drive the runtime has nowhere to read the file from
-        if (driveD == null) return;
-
+        File driveD = new File(container.getRootDir(), ".wine/drive_d");
         File conf = new File(driveD, CONF_FILE);
         // The runtime matches both the key and the value without trimming, so no spaces around the =
         String line = CONF_DIRECT + "=" + (directTransport ? "1" : "0");

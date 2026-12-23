@@ -15,7 +15,6 @@ import androidx.annotation.Nullable;
 import androidx.preference.PreferenceManager;
 
 import com.winlator.cmod.R;
-import com.winlator.cmod.contents.AdrenotoolsManager;
 import com.winlator.cmod.contents.ContentProfile;
 import com.winlator.cmod.contents.ContentsManager;
 import com.winlator.cmod.core.AppUtils;
@@ -233,11 +232,6 @@ public class GraphicsDriverConfigDialog extends ContentDialog {
 
         wrapperVersions.addAll(Arrays.asList(wrapperDefaultVersions));
         
-        // Add installed versions from AdrenotoolsManager
-        AdrenotoolsManager adrenotoolsManager = new AdrenotoolsManager(context);
-        wrapperVersions.addAll(adrenotoolsManager.enumarateInstalledDrivers());
-
-
         availableExtensions = new ArrayList<>(Arrays.asList(GPUInformation.enumerateExtensions()));
 
         // Remove essential and wrapper disabled extensions

@@ -173,6 +173,13 @@ public abstract class FileUtils {
             File parent = dstFile.getParentFile();
             if (!srcFile.exists() || (parent != null && !parent.exists() && !parent.mkdirs())) return false;
 
+            // Avoid truncating a Wine library shared with the prefix.
+            try {
+                if (dstFile.exists() && Files.isSameFile(srcFile.toPath(), dstFile.toPath())) return true;
+                Files.deleteIfExists(dstFile.toPath());
+            } catch (IOException e) {
+                return false;
+            }
             try (FileChannel inChannel = (new FileInputStream(srcFile)).getChannel();
                  FileChannel outChannel = (new FileOutputStream(dstFile)).getChannel()) {
                 inChannel.transferTo(0, inChannel.size(), outChannel);

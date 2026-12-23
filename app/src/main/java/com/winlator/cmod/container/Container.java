@@ -491,7 +491,10 @@ public class Container {
             data.put("gstreamerWorkaround", gstreamerWorkaround);
             data.put("mapMergeShim", mapMergeShim);
             if (!WineInfo.isMainWineVersion(wineVersion)) data.put("wineVersion", wineVersion);
-            FileUtils.writeString(getConfigFile(), data.toString());
+            File config = getConfigFile();
+            File next = new File(config.getParentFile(), config.getName() + ".new");
+            if (!FileUtils.writeString(next, data.toString()) || !next.renameTo(config))
+                throw new IllegalStateException("Cannot save PC VR settings");
         }
         catch (JSONException e) {}
     }

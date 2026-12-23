@@ -20,6 +20,8 @@ package com.winlator.xr;
 
 import android.app.Activity;
 import android.os.Binder;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.ResultReceiver;
 import com.winlator.cmod.EmbeddedRuntime;
 import android.app.ActivityOptions;
@@ -37,7 +39,6 @@ import androidx.preference.PreferenceManager;
 
 import com.winlator.cmod.R;
 import com.winlator.cmod.contentdialog.ContentDialog;
-import com.winlator.cmod.core.LaunchReport;
 import com.winlator.cmod.core.SessionSettings;
 import com.winlator.cmod.xserver.XKeycode;
 import com.winlator.cmod.XServerDisplayActivity;
@@ -174,6 +175,11 @@ public class XrActivity extends XServerDisplayActivity {
         if (receiver != null) {
             Bundle result = new Bundle();
             result.putBinder(EmbeddedRuntime.SESSION, new Binder());
+            result.putParcelable(EmbeddedRuntime.CONTROL, new ResultReceiver(new Handler(Looper.getMainLooper())) {
+                @Override protected void onReceiveResult(int code, Bundle args) {
+                    if (code == EmbeddedRuntime.FINISH && !closing && !isFinishing()) exitApp();
+                }
+            });
             receiver.send(EmbeddedRuntime.STARTED, result);
         }
         super.onCreate(savedInstanceState);
@@ -261,8 +267,12 @@ public class XrActivity extends XServerDisplayActivity {
         closeSession();
     }
 
+    private boolean exiting;
+
     @Override
     public void exitApp() {
+        if (exiting) return;
+        exiting = true;
         shutdownXr();
         super.exitApp();
     }
@@ -270,7 +280,6 @@ public class XrActivity extends XServerDisplayActivity {
     public synchronized void closeSession() {
         if (closing) return;
         closing = true;
-        LaunchReport.onSessionEnd();
         if (xrInput != null) xrInput.unload();
         shutdownXr();
 
@@ -398,25 +407,6 @@ public class XrActivity extends XServerDisplayActivity {
                 ContentDialog.info(this, R.string.hint_camera_adjust, dialogInterface -> adjustCamera = false);
                 break;
         }
-    }
-
-    public static void openIntent(Activity context, int containerId, String path) {
-        // Create the launch intent
-        Intent intent = new Intent(context, XrDevice.getRuntime());
-        intent.putExtra("container_id", containerId);
-        if (path != null) {
-            intent.putExtra("shortcut_path", path);
-        }
-
-        // Set the flags
-        final int mainDisplayId = Display.DEFAULT_DISPLAY;
-        ActivityOptions options = ActivityOptions.makeBasic().setLaunchDisplayId(mainDisplayId);
-        intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK |
-                Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-
-        // Launch the activity
-        context.getBaseContext().startActivity(intent, options.toBundle());
-        context.finish();
     }
 
     public synchronized void updateFrame() {
