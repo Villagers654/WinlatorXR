@@ -26,10 +26,13 @@ import com.winlator.xr.XrActivity;
 
 import java.util.ArrayList;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class XrVersion06 extends XrVersion05 {
 
     protected final ArrayList<Pair<Integer, Integer>> spaces = new ArrayList<>();
+
+    private final AtomicReference<String[]> pendingSpaces = new AtomicReference<>();
 
     private static final long[] POW10 = {1, 10, 100, 1000, 10000, 100000};
 
@@ -45,9 +48,28 @@ public class XrVersion06 extends XrVersion05 {
         // action/locate space data) from the same array instead of re-scanning the
         // message from scratch.
         String[] parts = parseAppInputValues(message);
+        if (parts.length <= input.length) return;
+
+        // The renderer iterates these native spaces while locating poses and drawing
+        // direct layers. Only change them between frames, on the same GL thread.
+        // Space updates are complete snapshots. Keep just the newest while paused.
         XrActivity instance = XrActivity.getInstance();
+        var view = instance == null ? null : instance.getXServerView();
+        if (view == null || XrActivity.isShutDown()) return;
+        if (pendingSpaces.getAndSet(parts) != null) return;
+        view.queueEvent(() -> {
+            String[] latest = pendingSpaces.getAndSet(null);
+            if (XrActivity.isShutDown() || XrActivity.getInstance() != instance) return;
+            try {
+                updateSpaces(instance, latest);
+            } catch (IllegalArgumentException | IndexOutOfBoundsException e) {
+                System.err.println("Invalid XrAPI space data: " + e.getMessage());
+            }
+        });
+    }
+
+    private void updateSpaces(XrActivity instance, String[] parts) {
         int idx = input.length;
-        if (idx > parts.length) return;
 
         // Process reference spaces
         if (idx < parts.length) {
@@ -77,8 +99,9 @@ public class XrVersion06 extends XrVersion05 {
         // Process locate spaces
         if (idx < parts.length) {
             synchronized (spaces) {
-                spaces.clear();
                 int count = Integer.parseInt(parts[idx++]);
+                if (count < 0 || count > (parts.length - idx) / 2) return;
+                spaces.clear();
                 instance.clearLocateSpaces();
                 for (int i = 0; i < count; i++) {
                     int a = Integer.parseInt(parts[idx++]);
