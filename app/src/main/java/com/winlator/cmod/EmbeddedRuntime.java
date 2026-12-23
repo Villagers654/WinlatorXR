@@ -10,6 +10,7 @@ import android.os.ResultReceiver;
 import com.winlator.cmod.container.Container;
 import com.winlator.cmod.container.ContainerManager;
 import com.winlator.cmod.contents.ContentsManager;
+import com.winlator.cmod.core.AppUtils;
 import com.winlator.cmod.core.DefaultVersion;
 import com.winlator.cmod.core.FileUtils;
 import com.winlator.cmod.core.TarCompressorUtils;
@@ -38,11 +39,22 @@ import java.util.function.IntPredicate;
 /** One private Proton prefix. All executable assets come from the signed application. */
 public final class EmbeddedRuntime {
     private static final String PROTON = "Proton-11.0-2-arm64ec-7";
-    private static final String IMAGE = "imagefs.tzst";
-    private static final String OXR = "contents/OXRWXR_v41.wcp";
-    private static final String COMPOSITE = "contents/OpenComposite_v25.wcp";
-    private static final String WINE = "contents/proton-11.0-2-arm64ec-wxr-vr.wcp";
-    private static final String PREFIX = "prefix.tzst";
+    private static final String IMAGE = "runtime/imagefs.tzst";
+    private static final String OXR = "runtime/contents/OXRWXR_v41.wcp";
+    private static final String COMPOSITE = "runtime/contents/OpenComposite_v25.wcp";
+    private static final String WINE = "runtime/contents/proton-11.0-2-arm64ec-wxr-vr.wcp";
+    private static final String PREFIX = "runtime/prefix.tzst";
+    private static final String FEX = "fexcore/fexcore-" + DefaultVersion.PROTON11_FEXCORE + ".tzst";
+    private static final String COMMON = "container_pattern_common.tzst";
+    private static final String AUDIO = "pulseaudio.tzst";
+    private static final String WRAPPER = "graphics_driver/" + DefaultVersion.PROTON11_GRAPHICS_DRIVER + ".tzst";
+    private static final String GRAPHICS = "graphics_driver/extra_libs.tzst";
+    private static final String DXVK = "dxwrapper/dxvk-" + DefaultVersion.PROTON11_DXVK + ".tzst";
+    private static final String VKD3D = "dxwrapper/vkd3d-" + DefaultVersion.PROTON11_VKD3D + ".tzst";
+    private static final String[] ARCHIVES = {
+            IMAGE, OXR, COMPOSITE, WINE, PREFIX, FEX, COMMON, AUDIO, WRAPPER, GRAPHICS, DXVK, VKD3D
+    };
+
     public static final String SESSION = "com.winlator.xr.SESSION";
     public static final int STARTED = 1;
     public static final int FINISH = 2;
@@ -54,6 +66,12 @@ public final class EmbeddedRuntime {
 
     public static File drive(Context context) {
         return new File(ImageFs.find(context).getRootDir(), "home/xuser-1/.wine/drive_c");
+    }
+
+    // The Windows OpenXR runtime looks for Z:/tmp/xr. Give it its own
+    // exchange drive, without mapping the system image or Android storage.
+    public static File xrDirectory(Context context) {
+        return new File(drive(context).getParentFile(), "drive_z/tmp/xr");
     }
 
     public static Intent launch(Context context, String game, String executable,
@@ -107,7 +125,8 @@ public final class EmbeddedRuntime {
                 throw new IOException("Could not prepare drive C. Check free space and retry.");
             setup.check();
             mountDrives(drive.toPath().getParent());
-            installFexCore(app, container);
+            manager.activateContainer(container);
+            installProfile(app, setup, container, image.getRootDir(), drive);
             setup.check();
             linkLibraries(xr, new File(drive, "oxrwxr"), "openxr_wxr.dll", "openxr_wxr32.dll");
             linkLibraries(vr, new File(drive, "OpenComposite/Runtime/bin"), "vrclient.dll", "vrclient_x64.dll");
@@ -154,38 +173,69 @@ public final class EmbeddedRuntime {
         }
     }
 
-    private static void installFexCore(Context context, Container container) throws IOException {
-        String version = container.getFEXCoreVersion();
-        File target = new File(container.getRootDir(), ".wine/drive_c/windows/system32");
-        File arm = new File(target, "libarm64ecfex.dll");
-        File wow = new File(target, "libwow64fex.dll");
-        if (version.equals(container.getExtra("fexcoreVersion")) && arm.length() > 0 && wow.length() > 0) return;
-        if (!TarCompressorUtils.extract(TarCompressorUtils.Type.ZSTD, context,
-                "fexcore/fexcore-" + version + ".tzst", target) || arm.length() == 0 || wow.length() == 0)
-            throw new IOException("Could not install FEXCore");
-        container.putExtra("fexcoreVersion", version);
+    // Finish all required overlays before handing control to the VR activity.
+    // Only the selected device's DXVK build is installed. VKD3D adds the
+    // separate D3D12 DLLs, so games using either API can share this prefix.
+    private static void installProfile(Context app, Setup setup, Container container,
+                                       File root, File drive) throws IOException {
+        File windows = new File(drive, "windows");
+        File system = new File(windows, "system32");
+        File pulse = new File(app.getFilesDir(), "pulseaudio");
+        String revision = AppUtils.getVersionCode(app) + "/" + FEX + "/" + DXVK + "/" + VKD3D;
+        if (revision.equals(container.getExtra("pcvrFiles"))) {
+            if (profileReady(root, windows, pulse)) return;
+            container.putExtra("pcvrFiles", null);
+            container.saveData();
+        }
+        setup.unpack(FEX, system, "FEXCore");
+        setup.unpack(COMMON, root, "the Windows launch helper");
+        setup.unpack(AUDIO, pulse, "the audio driver");
+        setup.unpack(WRAPPER, root, "the Vulkan wrapper");
+        setup.unpack(GRAPHICS, root, "the graphics libraries");
+        setup.unpack(DXVK, windows, "DXVK");
+        setup.unpack(VKD3D, windows, "VKD3D");
+        setup.check();
+        if (!profileReady(root, windows, pulse))
+            throw new IOException("The installed PC VR files are incomplete. Check free space and try again.");
+        container.putExtra("pcvrFiles", revision);
         container.saveData();
+    }
+
+    private static boolean profileReady(File root, File windows, File pulse) {
+        for (String name : new String[]{"winhandler.exe", "system32/libarm64ecfex.dll", "system32/libwow64fex.dll",
+                "system32/d3d11.dll", "syswow64/d3d11.dll", "system32/d3d12.dll", "syswow64/d3d12.dll"})
+            if (new File(windows, name).length() == 0) return false;
+        return new File(pulse, "modules/arm64/module-native-protocol-unix.so").length() > 0
+                && new File(pulse, "modules/arm64/module-aaudio-sink.so").length() > 0
+                && new File(root, "usr/lib/libvulkan_wrapper.so").length() > 0
+                && new File(root, "usr/lib/libutil_layer.so").length() > 0;
     }
 
     private static void mountDrives(Path prefix) throws IOException {
         Path devices = prefix.resolve("dosdevices");
         Path settings = prefix.resolve("drive_d");
-        for (Path dir : new Path[]{devices, settings}) {
+        Path exchange = prefix.resolve("drive_z");
+        Path xr = exchange.resolve("tmp/xr");
+        for (Path dir : new Path[]{devices, settings, exchange, xr.getParent(), xr}) {
             if (!Files.exists(dir, LinkOption.NOFOLLOW_LINKS)) Files.createDirectory(dir);
             if (!Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS))
                 throw new IOException("Invalid PC VR drive directory");
         }
-        // Expose only the prefix and the private OXRWXR settings folder. Never
-        // remove a real directory or a file in place of an unexpected mapping.
+        // Clear stale handshake files before either side can start. A renderer
+        // starting after the Windows client must not delete its version request.
+        for (String name : new String[]{"version", "vr", "sbs", "system", "mask"})
+            Files.deleteIfExists(xr.resolve(name));
+        // Refuse a real directory or file in place of an unexpected mapping.
         try (DirectoryStream<Path> drives = Files.newDirectoryStream(devices, "[A-Za-z]:")) {
             for (Path drive : drives) {
                 String name = drive.getFileName().toString();
                 if (!Files.isSymbolicLink(drive)) throw new IOException("Invalid drive " + name);
-                if (!name.equals("c:") && !name.equals("d:")) Files.delete(drive);
+                if (!name.equals("c:") && !name.equals("d:") && !name.equals("z:")) Files.delete(drive);
             }
         }
         link(devices.resolve("c:"), new File("../drive_c").toPath());
         link(devices.resolve("d:"), new File("../drive_d").toPath());
+        link(devices.resolve("z:"), new File("../drive_z").toPath());
     }
 
     // AssetManager streams these stored archives in order. Count the bytes
@@ -209,11 +259,18 @@ public final class EmbeddedRuntime {
             if (!getAsBoolean()) throw new IOException("Runtime preparation cancelled.");
         }
 
+        void unpack(String name, File destination, String label) throws IOException {
+            try (InputStream source = open(name)) {
+                if (!TarCompressorUtils.extract(TarCompressorUtils.Type.ZSTD, source, destination))
+                    throw new IOException("Could not unpack " + label + ". Check free space and try again.");
+            }
+        }
+
         InputStream open(String name) throws IOException {
             // A fully installed prefix never opens any setup files.
             if (offsets.isEmpty()) {
-                for (String file : new String[]{IMAGE, OXR, COMPOSITE, WINE, PREFIX}) {
-                    try (AssetFileDescriptor fd = assets.openFd("runtime/" + file)) {
+                for (String file : ARCHIVES) {
+                    try (AssetFileDescriptor fd = assets.openFd(file)) {
                         offsets.put(file, total);
                         total += fd.getLength();
                     }
@@ -221,7 +278,7 @@ public final class EmbeddedRuntime {
             }
             done = offsets.get(name);
             check();
-            return new FilterInputStream(assets.open("runtime/" + name, AssetManager.ACCESS_STREAMING)) {
+            return new FilterInputStream(assets.open(name, AssetManager.ACCESS_STREAMING)) {
                 @Override public int read(byte[] buffer, int offset, int length) throws IOException {
                     check();
                     int n = super.read(buffer, offset, length);

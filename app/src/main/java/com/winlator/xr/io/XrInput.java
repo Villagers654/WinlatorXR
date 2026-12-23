@@ -91,7 +91,7 @@ public class XrInput {
     // front, which XrContentDialog is holding anyway, and dropped as soon as it is not.
     private ContentDialog faceButtonDialog = null;
 
-    private XrAPI xrAPI = null;
+    private volatile XrAPI xrAPI;
     private boolean wasBlocking = false;
 
     // Reused for updateXServer() instead of spawning a new OS thread every VR frame.
@@ -119,6 +119,7 @@ public class XrInput {
     }
 
     public void unload() {
+        if (xrAPI != null) xrAPI.close();
         xServerExecutor.shutdownNow();
         xrHaptics.unload();
     }
@@ -340,9 +341,7 @@ public class XrInput {
     private void updateXrAPI(XrActivity instance) {
         try {
             if (xrAPI == null) {
-                // Set the param to true and put a udp_debug folder in your Winlator D:\ drive
-                // with a file named the IP on LAN to send XR data via UDP traffic to that IP.
-                xrAPI = new XrAPI(false);
+                xrAPI = new XrAPI(instance);
             }
 
             // VR mode update

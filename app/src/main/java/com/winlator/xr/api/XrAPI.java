@@ -19,39 +19,38 @@
 package com.winlator.xr.api;
 
 import androidx.annotation.NonNull;
-import android.annotation.SuppressLint;
+import android.content.Context;
 import android.os.Build;
 
+import com.winlator.cmod.EmbeddedRuntime;
 import com.winlator.cmod.xserver.XServer;
 import com.winlator.xr.XrActivity;
 
 import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
+import java.io.IOException;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
-import java.util.Objects;
-import java.util.Scanner;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-public class XrAPI implements XrInterface {
+public class XrAPI implements XrInterface, AutoCloseable {
 
     private static final int BUFFER_SIZE = 16384;
-    @SuppressLint("SdCardPath")
-    private static final String PATH_API = "/data/data/com.winlator.cmod/files/imagefs/tmp/xr";
-    @SuppressLint("SdCardPath")
-    private static final String PATH_DEBUG = "/sdcard/Download/udp_debug";
+    private final File directory;
     private static final String SYSTEM_FILE = "system";
     private static final String MASK_FILE = "mask";
     private static final String VERSION_FILE = "version";
 
     private XrInterface impl = null;
-    private final DatagramSocket socket = new DatagramSocket();
-    // Looked up once: resolving it again for every packet cost a lookup per VR frame
-    private InetAddress localAddress = null;
+    // OXRWXR is a local IPv4 peer. Tracking never needs a network interface.
+    private final InetAddress localAddress = InetAddress.getByName("127.0.0.1");
+    private final DatagramSocket socket = new DatagramSocket(0, localAddress);
+    private final DatagramSocket[] listeners = new DatagramSocket[PortIntent.values().length];
 
     // Reused for sendAsync() instead of spawning a new OS thread every VR frame.
     private final ExecutorService sendExecutor = Executors.newSingleThreadExecutor(r -> {
@@ -60,58 +59,34 @@ public class XrAPI implements XrInterface {
         return t;
     });
 
-    private String debugIp = null;
-    private final boolean debugMode;
-
-    public XrAPI(boolean debugMode) throws Exception {
-        //Ensure directory exists
-        File dir = new File(PATH_API);
-        if (!dir.exists()) {
-            if (!dir.mkdirs()) {
-                throw new Exception("Filesystem issue");
-            }
-        }
-
-        //Ensure there are no previous data
-        for (File file : Objects.requireNonNull(dir.listFiles())) {
-            if (!file.delete()) {
-                throw new Exception("Filesystem issue");
-            }
-        }
-
-        writeSystemInfo();
-
-        //Set debug mode
-        this.debugMode = debugMode;
+    public XrAPI(Context context) throws IOException {
+        directory = EmbeddedRuntime.xrDirectory(context);
     }
 
-    // The launch clears the tmp dir, so this is called again after that or the runtime falls back to 1280x720
-    public static void writeSystemInfo() throws Exception {
-        File dir = new File(PATH_API);
-        if (!dir.exists() && !dir.mkdirs()) {
-            throw new Exception("Filesystem issue");
-        }
+    private static void publish(Path file, String data) throws IOException {
+        Path stage = file.resolveSibling(file.getFileName() + ".new");
+        Files.deleteIfExists(stage);
+        Files.write(stage, data.getBytes(StandardCharsets.US_ASCII));
+        Files.move(stage, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+    }
+
+    // The startup worker and GL thread can both publish the display size.
+    public static synchronized void writeSystemInfo(XrActivity activity) throws IOException {
+        Path dir = EmbeddedRuntime.xrDirectory(activity).toPath();
         String info = "";
         info += Build.MANUFACTURER.toUpperCase() + "\n";
         info += Build.PRODUCT.toUpperCase() + "\n";
         info += Build.VERSION.RELEASE.toUpperCase() + "\n";
         info += Build.VERSION.SECURITY_PATCH.toUpperCase() + "\n";
-        info += XrActivity.getInstance().getScreenSize() + "\n";
+        info += activity.getScreenSize() + "\n";
         // Per-eye size for direct PC VR frames; older runtimes stop reading at the line above
-        info += XrActivity.getInstance().getDirectEyeSize() + "\n";
+        info += activity.getDirectEyeSize() + "\n";
         // Tells a runtime that knows XrAPI 0.7 it may ask for it; one that doesn't never reads this far
         info += "BINARY_UDP\n";
-        FileOutputStream fos = new FileOutputStream(new File(dir, SYSTEM_FILE));
-        fos.write(info.getBytes(StandardCharsets.US_ASCII));
-        fos.close();
+        publish(dir.resolve(SYSTEM_FILE), info);
 
-        // The lens-hidden area of each eye, for the runtime's xrGetVisibilityMaskKHR; no file if the headset has none
-        String mask = XrActivity.getInstance().nativeGetVisibilityMask();
-        if (!mask.isEmpty()) {
-            fos = new FileOutputStream(new File(dir, MASK_FILE));
-            fos.write(mask.getBytes(StandardCharsets.US_ASCII));
-            fos.close();
-        }
+        String mask = activity.nativeGetVisibilityMask();
+        if (mask != null && !mask.isEmpty()) publish(dir.resolve(MASK_FILE), mask);
     }
 
     public void consumeInputs(XServer xServer) {
@@ -161,64 +136,43 @@ public class XrAPI implements XrInterface {
     }
 
     public void send(@NonNull byte[] bytes) throws Exception {
-        //Send data to localhost
-        if (localAddress == null) localAddress = InetAddress.getLocalHost();
-        InetAddress address = localAddress;
         for (int port : getPortsOut()) {
-            socket.send(new DatagramPacket(bytes, bytes.length, address, port));
-        }
-
-        if (debugMode) {
-            //Get requested IP from the filesystem
-            if (debugIp == null) {
-                debugIp = "";
-                File debugDir = new File(PATH_DEBUG);
-                if (debugDir.exists()) {
-                    for (File file : Objects.requireNonNull(debugDir.listFiles())) {
-                        debugIp = file.getName();
-                        break;
-                    }
-                }
-            }
-
-            //Send the data over the network
-            if (!debugIp.isEmpty()) {
-                InetAddress debugIPAdd = InetAddress.getByName(debugIp);
-                for (int port : getPortsOut()) {
-                    socket.send(new DatagramPacket(bytes, bytes.length, debugIPAdd, port));
-                }
-            }
+            socket.send(new DatagramPacket(bytes, bytes.length, localAddress, port));
         }
     }
 
-    public void sendAsync(@NonNull byte[] bytes) {
+    public synchronized void sendAsync(@NonNull byte[] bytes) {
+        if (socket.isClosed()) return;
         sendExecutor.execute(() -> {
             try {
                 send(bytes);
             } catch (Exception e) {
-                e.printStackTrace();
+                if (!socket.isClosed()) e.printStackTrace();
             }
         });
     }
 
-    public void updateImplementation() {
-        if (impl != null) {
+    @Override
+    public synchronized void close() {
+        socket.close();
+        sendExecutor.shutdownNow();
+        for (DatagramSocket listener : listeners) {
+            if (listener != null) listener.close();
+        }
+    }
+
+    public synchronized void updateImplementation() {
+        if (impl != null || socket.isClosed()) {
             return;
         }
 
-        //Check if the host requested XrAPI
-        File file = new File(PATH_API, VERSION_FILE);
-        if (file.exists()) {
-            try {
-                //Get requested API version
-                FileInputStream fis = new FileInputStream(file);
-                Scanner sc = new Scanner(fis);
-                String version = sc.nextLine();
-                sc.close();
-                fis.close();
-
-                //Decide which implementation to use
-                if (version.startsWith("0.1")) impl = new XrVersion01(new File(PATH_API));
+        // The guest may have created the file without finishing its first line.
+        Path file = directory.toPath().resolve(VERSION_FILE);
+        if (Files.isRegularFile(file)) {
+            try (java.io.BufferedReader reader = Files.newBufferedReader(file, StandardCharsets.US_ASCII)) {
+                String version = reader.readLine();
+                if (version == null) return;
+                if (version.startsWith("0.1")) impl = new XrVersion01(directory);
                 if (version.startsWith("0.2")) impl = new XrVersion02();
                 if (version.startsWith("0.3")) impl = new XrVersion03();
                 if (version.startsWith("0.4")) impl = new XrVersion04();
@@ -243,22 +197,25 @@ public class XrAPI implements XrInterface {
                 if (port > 0) {
                     // initialize UDP
                     byte[] buffer = new byte[BUFFER_SIZE];
-                    DatagramSocket socket = new DatagramSocket(port);
+                    DatagramSocket listener = new DatagramSocket(port, localAddress);
+                    listeners[intent.ordinal()] = listener;
                     DatagramPacket packet = new DatagramPacket(buffer, buffer.length);
 
-                    // start listening to the port
+                    // Input belongs to the session, including the first frame
+                    // and pauses while the headset's system menu is open.
                     Thread udpThread = new Thread(() -> {
-                        try {
-                            while (XrActivity.isActive()) {
-                                socket.receive(packet);
+                        try (listener) {
+                            while (!listener.isClosed()) {
+                                packet.setLength(buffer.length);
+                                listener.receive(packet);
                                 try {
-                                    dataReceived(intent, new String(buffer, 0, packet.getLength()));
+                                    dataReceived(intent, new String(buffer, 0, packet.getLength(), StandardCharsets.UTF_8));
                                 } catch (Exception e) {
                                     System.err.println("Error parsing UDP packet: " + e.getMessage());
                                 }
                             }
-                        } catch (Exception e) {
-                            System.err.println("Error listening for UDP packets: " + e.getMessage());
+                        } catch (IOException e) {
+                            if (!socket.isClosed()) System.err.println("Error listening for UDP packets: " + e.getMessage());
                         }
                     }, "XrAPI-UDP-" + intent);
                     udpThread.setDaemon(true);

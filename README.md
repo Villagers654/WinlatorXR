@@ -36,8 +36,14 @@ processes have the same Android UID. Only launch trusted games.
    Proton 11 ARM64EC, OXRWXR and OpenComposite without ZIP recompression. Supply the prefix as
    uncompressed `runtime/prefix.tzst` with only the C drive mapping. The initial setup
    shares unchanged Wine libraries through relative symbolic links, with
-   a copy fallback on filesystems that cannot create them. It returns the
-   private C drive. A separate private D mapping holds OXRWXR settings.
+   a copy fallback on filesystems that cannot create them. Also store the
+   Windows launch helpers (`container_pattern_common.tzst`), PulseAudio,
+   FEXCore, Vulkan wrapper, graphics libraries, DXVK and VKD3D archives
+   without ZIP recompression. Setup installs and checks these before it
+   returns the private C drive. Interrupted setup can be retried.
+   The private D drive holds OXRWXR settings.
+   Z maps only to a private exchange drive. Both clients use `Z:/tmp/xr`
+   for display and tracking negotiation and IPv4 loopback for input.
 5. Attach the game and call `EmbeddedRuntime.launch` with a stable game ID,
    a Windows executable path, arguments and the direct transport setting.
    Launch its explicit intent from the foreground host. The result receiver

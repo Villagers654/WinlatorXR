@@ -152,7 +152,7 @@ public class XrRenderer extends GLRenderer {
             // The headset's eye size is only known now; the runtime reads it at the game's xrCreateInstance
             activity.updateRecommendedEyeSize();
             try {
-                XrAPI.writeSystemInfo();
+                XrAPI.writeSystemInfo(activity);
             } catch (Exception e) {
                 Log.e("XrRenderer", "Failed to write XR system info", e);
             }
