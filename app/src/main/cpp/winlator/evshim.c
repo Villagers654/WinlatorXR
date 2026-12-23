@@ -22,16 +22,14 @@ static int vjoy_ids[MAX_GAMEPADS] = {-1};
 static int read_fd  [MAX_GAMEPADS] = {-1};
 static int rumble_fd[MAX_GAMEPADS] = {-1};
 static void *handle = NULL;
-static pthread_mutex_t shm_mutex = PTHREAD_MUTEX_INITIALIZER;
 
-struct gamepad_io {
+/* WinHandler updates the input at offset zero and reads rumble at 32. */
+struct gamepad_input {
     int16_t lx, ly, rx, ry, lt, rt;
     uint8_t btn[15];
     uint8_t hat;
-    uint8_t _padding[4];
-    uint16_t low_freq_rumble;
-    uint16_t high_freq_rumble;
 };
+_Static_assert(sizeof(struct gamepad_input) == 28, "WinHandler input layout");
 
 static int (*p_SDL_Init)(uint32_t flags);
 static const char * (*p_SDL_GetError)(void);
@@ -61,9 +59,7 @@ static int OnRumble(void *userdata,
 
     uint16_t vals[2] = { low_frequency_rumble, high_frequency_rumble };
 
-    pthread_mutex_lock(&shm_mutex);             /* NEW */
     ssize_t w = pwrite(rumble_fd[idx], vals, sizeof(vals), 32);
-    pthread_mutex_unlock(&shm_mutex);           /* NEW */
 
     if (w != (ssize_t)sizeof(vals))
         LOGE("Rumble write failed (P%d): %s\n", idx, strerror(errno));
@@ -99,14 +95,13 @@ static void *vjoy_updater(void *arg)
         return NULL;
     }
 
-    struct gamepad_io cur, last_state = {0};
+    struct gamepad_input cur, last_state = {0};
 
     LOGI("VJOY UPDATER P%d running (PID %d)\n", idx, getpid());
 
     for (;;) {
-        pthread_mutex_lock(&shm_mutex);
-
-        ssize_t n = read(fd, &cur, sizeof cur);
+        /* The producer overwrites one snapshot in a fixed-size file. */
+        ssize_t n = pread(fd, &cur, sizeof cur, 0);
 
         if (n == sizeof cur && memcmp(&cur, &last_state, sizeof cur) != 0) {
 
@@ -127,8 +122,6 @@ static void *vjoy_updater(void *arg)
         else if (n < 0) {
             LOGE("P%d: read error: %s\n", idx, strerror(errno));
         }
-
-        pthread_mutex_unlock(&shm_mutex);
 
         p_SDL_Delay(5);
     }
