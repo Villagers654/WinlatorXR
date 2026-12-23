@@ -117,9 +117,7 @@ public class XrController {
         XrInterface.ControllerButton primaryRight = XrActivity.mouseLeftHanded ? XrInterface.ControllerButton.L_THUMBSTICK_RIGHT : XrInterface.ControllerButton.R_THUMBSTICK_RIGHT;
 
         XrContentDialog dialog = XrContentDialog.getFrontInstance();
-        // The startup dialog has nothing on it to navigate, and the hint it shows is how to open
-        // the menu, so the hold that opens the menu has to work while it is up. The menu opens
-        // over it; the hint goes on its own timer as usual.
+        // The status view has no controls. Keep the menu hold available.
         if (dialog instanceof XrStartupDialog) {
             if (buttons[primaryPress.ordinal()]) {
                 if (primaryButtonPressTime == 0) primaryButtonPressTime = System.currentTimeMillis();

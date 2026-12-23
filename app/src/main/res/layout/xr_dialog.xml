@@ -235,13 +235,6 @@
                                 </RadioGroup>
                             </LinearLayout>
 
-                            <CheckBox
-                                android:id="@+id/CBDisableStartupHints"
-                                android:layout_width="match_parent"
-                                android:layout_height="wrap_content"
-                                android:background="@drawable/xr_selector"
-                                android:text="@string/xr_disable_startup_hints" />
-
                             <TextView
                                 android:id="@+id/TVEnvironment"
                                 android:layout_width="wrap_content"

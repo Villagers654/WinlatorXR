@@ -55,6 +55,9 @@ public final class EmbeddedRuntime {
     private static final String VKD3D = "dxwrapper/vkd3d-" + DefaultVersion.PROTON11_VKD3D + ".tzst";
     private static final String[] PROFILE = {FEX, COMMON, AUDIO, WRAPPER, GRAPHICS, DXVK, VKD3D};
 
+    /** Optional status text in the language chosen in the host app. */
+    public static final String STARTING_TEXT = "com.winlator.xr.STARTING_TEXT";
+    public static final String CLOSING_TEXT = "com.winlator.xr.CLOSING_TEXT";
     public static final String SESSION = "com.winlator.xr.SESSION";
     public static final int STARTED = 1;
     public static final int FINISH = 2;

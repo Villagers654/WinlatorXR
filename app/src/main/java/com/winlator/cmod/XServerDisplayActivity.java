@@ -76,7 +76,6 @@ import com.winlator.cmod.core.AppUtils;
 import com.winlator.cmod.core.EnvVars;
 import com.winlator.cmod.core.FileUtils;
 import com.winlator.cmod.core.KeyValueSet;
-import com.winlator.cmod.core.PreloaderDialog;
 import com.winlator.cmod.core.ProcessHelper;
 import com.winlator.cmod.core.SessionSettings;
 import com.winlator.cmod.core.StringUtils;
@@ -162,7 +161,6 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
     private String startupSelection;
     private WineInfo wineInfo;
     private final EnvVars envVars = new EnvVars();
-    private boolean firstTimeBoot = false;
     private SharedPreferences preferences;
     private WinHandler winHandler;
     private float globalCursorSpeed = 1.0f;
@@ -176,7 +174,6 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
     private ContentsManager contentsManager;
     private boolean navigationFocused = false;
     private String lc_all = "";
-    private PreloaderDialog preloaderDialog = null;
     private XrStartupDialog startupDialog = null;
     private Runnable configChangedCallback = null;
     private boolean isPaused = false;
@@ -247,7 +244,6 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
 
         setupAudioDeviceListener();
 
-        preloaderDialog = new PreloaderDialog(this);
         startupDialog = new XrStartupDialog(this);
         preferences = PreferenceManager.getDefaultSharedPreferences(this);
 
@@ -361,7 +357,6 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
 
         enableLogs = preferences.getBoolean("enable_wine_debug", false)
                 || preferences.getBoolean("enable_box86_64_logs", false);
-        firstTimeBoot = container.getExtra("appVersion").isEmpty();
 
         String wineVersion = container.getWineVersion();
         wineInfo = WineInfo.fromIdentifier(this, contentsManager, wineVersion);
@@ -429,7 +424,7 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
 
         this.dxwrapperConfig = DXVKConfigDialog.parseConfig(dxwrapperConfig, true);
 
-        startupDialog.show(R.string.starting_up, firstTimeBoot);
+        startupDialog.show();
 
         inputControlsManager = new InputControlsManager(this);
         xServer = new XServer(new ScreenInfo(screenSize));
@@ -443,9 +438,7 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
             public void onUpdateWindowContent(Window window) {
                 if (!winStarted[0] && window.isApplicationWindow()) {
                     xServerView.getRenderer().setCursorVisible(true);
-                    // Not a dismiss: the dialog decides for itself how much longer it stays
-                    // over the game, which is its only chance to finish a hint.
-                    runOnUiThread(() -> startupDialog.onGameWindowReady());
+                    runOnUiThread(startupDialog::onGameWindowReady);
                     winStarted[0] = true;
                 }
 
@@ -703,30 +696,26 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
         ProcessHelper.pauseAllWineProcesses();
     }
 
+    @Override
+    protected void onDestroy() {
+        if (startupDialog != null) startupDialog.dismiss();
+        super.onDestroy();
+    }
+
     public void exitApp() {
-
-        preloaderDialog.show(R.string.closing_app);
-
-        new Handler(Looper.getMainLooper()).postDelayed(() -> {
-
-            Executors.newSingleThreadExecutor().execute(() -> {
-
-            if (audioManager != null && audioDeviceCallback != null) {
-                audioManager.unregisterAudioDeviceCallback(audioDeviceCallback);
+        if (startupDialog != null && !isFinishing() && !isDestroyed()) startupDialog.showClosing();
+        new Thread(() -> {
+            try {
+                if (audioManager != null && audioDeviceCallback != null)
+                    audioManager.unregisterAudioDeviceCallback(audioDeviceCallback);
+                if (sensorManager != null) sensorManager.unregisterListener(gyroListener);
+                if (environment != null) environment.stopEnvironmentComponents();
+                if (winHandler != null) winHandler.stop();
+                ProcessHelper.terminateAllWineProcesses();
+            } finally {
+                runOnUiThread(this::finishAndRemoveTask);
             }
-
-            if (sensorManager != null) sensorManager.unregisterListener(gyroListener);
-            if (environment != null) environment.stopEnvironmentComponents();
-            if (winHandler != null) winHandler.stop();
-            ProcessHelper.terminateAllWineProcesses();
-
-            // Finish the activity on the main UI thread
-            runOnUiThread(() -> {
-                preloaderDialog.close();
-                finishAndRemoveTask();
-                });
-            });
-        }, 1000);
+        }, "PC VR shutdown").start();
     }
 
     private void releasePointerCaptureIfNeeded(String reason) {

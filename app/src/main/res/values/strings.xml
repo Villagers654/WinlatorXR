@@ -134,7 +134,7 @@
     <string name="duplicating_container">Duplicating Container…</string>
     <string name="installing_system_files">Installing System Files…</string>
     <string name="updating_system_files">Updating System Files…</string>
-    <string name="starting_up">Starting up…</string>
+    <string name="starting_up">Starting the game…</string>
     <string name="unable_to_install_system_files">Unable to install system files</string>
     <string name="keyboard">Keyboard</string>
     <string name="toggle_fullscreen">Toggle Fullscreen</string>
@@ -653,11 +653,6 @@
     <string name="xr_reset_to_default_done">The XR, motion control and screen effect settings for this game have been reset to the defaults.</string>
     <string name="xr_reset_to_default_none">This game has no settings of its own. It is already using the defaults.</string>
     <string name="xr" translatable="false">XR</string>
-    <string name="xr_startup_hint_label">Tip</string>
-    <string name="xr_startup_hint_menu">To show XR Menu, long press the right joystick click (R3)</string>
-    <string name="xr_startup_hint_menu_left_handed">To show XR Menu, long press the left joystick click (L3)</string>
-    <string name="xr_disable_startup_hints">Do not show control hints while a game starts</string>
-    <string name="xr_startup_hint_disable_where">Turn tips off in Settings › XR</string>
     <string name="cpu_level">CPU level</string>
     <string name="gpu_level">GPU level</string>
     <string name="refresh_rate">Refresh rate</string>
@@ -913,7 +908,7 @@ E.g. <b>META</b> for <i>META key</i>, \n
     <string name="assign">Assign</string>
     <string name="press_any_button_for_player">Press any button on the controller for</string>
     <string name="restart_required_for_changes">Restart container for changes to take effect</string>
-    <string name="closing_app">Shutting Down...</string>
+    <string name="closing_app">Quitting…</string>
     <string name="creating_shortcut">Generating shortcuts...</string>
     <string name="vibrate">Vibration</string>
     <string name="gyro">Motion Controls</string>
