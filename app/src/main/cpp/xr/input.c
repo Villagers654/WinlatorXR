@@ -113,25 +113,27 @@ void XrInputInit(struct XrEngine* engine, struct XrInput* input)
         pico = suggest_profile(instance, "/interaction_profiles/pico/neo3_controller", bindings, curr);
         bindings[menu] = standard;
     }
+    bool accepted = pico;
     if (!pico || !engine->PlatformFlag[PLATFORM_CONTROLLER_PICO])
     {
         const char* touch = "/interaction_profiles/oculus/touch_controller";
         // A runtime without thumbrest support rejects the entire set.
         bindings[curr] = XrInputGetBinding(instance, input->ThumbrestLeft, "/user/hand/left/input/thumbrest/touch");
         bindings[curr + 1] = XrInputGetBinding(instance, input->ThumbrestRight, "/user/hand/right/input/thumbrest/touch");
-        if (!suggest_profile(instance, touch, bindings, curr + 2) &&
-            !suggest_profile(instance, touch, bindings, curr) && !pico)
-        {
-            // Fall back to the core profile on a headset without Touch emulation.
-            curr = posesAndMenu;
-            bindings[curr++] = XrInputGetBinding(instance, input->IndexLeft, "/user/hand/left/input/select/click");
-            bindings[curr++] = XrInputGetBinding(instance, input->IndexRight, "/user/hand/right/input/select/click");
-            bindings[curr++] = XrInputGetBinding(instance, input->VibrateLeftFeedback, "/user/hand/left/output/haptic");
-            bindings[curr++] = XrInputGetBinding(instance, input->VibrateRightFeedback, "/user/hand/right/output/haptic");
-            if (!suggest_profile(instance, "/interaction_profiles/khr/simple_controller", bindings, curr))
-                ALOGE("No supported controller profile accepted the bindings");
-        }
+        accepted |= suggest_profile(instance, touch, bindings, curr + 2) ||
+                    suggest_profile(instance, touch, bindings, curr);
     }
+
+    // A runtime can accept Touch bindings even when the connected controllers
+    // only expose the core profile. Register both before attaching the action set
+    // so the runtime can select bindings per hand and switch controllers later.
+    curr = posesAndMenu;
+    bindings[curr++] = XrInputGetBinding(instance, input->IndexLeft, "/user/hand/left/input/select/click");
+    bindings[curr++] = XrInputGetBinding(instance, input->IndexRight, "/user/hand/right/input/select/click");
+    bindings[curr++] = XrInputGetBinding(instance, input->VibrateLeftFeedback, "/user/hand/left/output/haptic");
+    bindings[curr++] = XrInputGetBinding(instance, input->VibrateRightFeedback, "/user/hand/right/output/haptic");
+    if (!suggest_profile(instance, "/interaction_profiles/khr/simple_controller", bindings, curr) && !accepted)
+        ALOGE("No supported controller profile accepted the bindings");
 
     // Attach actions
     XrSessionActionSetsAttachInfo attach_info = {};
