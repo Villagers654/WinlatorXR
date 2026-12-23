@@ -227,26 +227,13 @@ Java_com_winlator_xr_XrActivity_init(JNIEnv *env, jobject obj, jint width, jint 
     if (xr_initialized) {
         return;
     }
-    if (strcmp(gManufacturer, "PICO") == 0) {
-        memset(&xr_module_engine, 0, sizeof(xr_module_engine));
-        xr_module_engine.PlatformFlag[PLATFORM_CONTROLLER_PICO] = true;
-        xr_module_engine.PlatformFlag[PLATFORM_EXTENSION_INSTANCE] = true;
-        xr_module_engine.PlatformFlag[PLATFORM_EXTENSION_PASSTHROUGH] = true;
-        xr_module_engine.PlatformFlag[PLATFORM_EXTENSION_PERFORMANCE] = true;
-        xr_module_engine.PlatformFlag[PLATFORM_EXTENSION_REFRESHRATE] = true;
-    } else if (strcmp(gManufacturer, "PLAY FOR DREAM") == 0) {
-        memset(&xr_module_engine, 0, sizeof(xr_module_engine));
-        xr_module_engine.PlatformFlag[PLATFORM_CONTROLLER_QUEST] = true;
-        xr_module_engine.PlatformFlag[PLATFORM_EXTENSION_INSTANCE] = true;
-        xr_module_engine.PlatformFlag[PLATFORM_EXTENSION_PASSTHROUGH] = true;
-        xr_module_engine.PlatformFlag[PLATFORM_EXTENSION_PERFORMANCE] = true;
-    } else {
-        memset(&xr_module_engine, 0, sizeof(xr_module_engine));
-        xr_module_engine.PlatformFlag[PLATFORM_CONTROLLER_QUEST] = true;
-        xr_module_engine.PlatformFlag[PLATFORM_EXTENSION_PASSTHROUGH] = true;
-        xr_module_engine.PlatformFlag[PLATFORM_EXTENSION_PERFORMANCE] = true;
-        xr_module_engine.PlatformFlag[PLATFORM_EXTENSION_REFRESHRATE] = true;
-    }
+    memset(&xr_module_engine, 0, sizeof(xr_module_engine));
+    const bool pico = !strcasecmp(gManufacturer, "PICO");
+    const bool quest = !strcasecmp(gManufacturer, "META") || !strcasecmp(gManufacturer, "OCULUS");
+    xr_module_engine.PlatformFlag[PLATFORM_CONTROLLER_PICO] = pico;
+    xr_module_engine.PlatformFlag[PLATFORM_CONTROLLER_QUEST] = !pico;
+    xr_module_engine.PlatformFlag[PLATFORM_EXTENSION_INSTANCE] = !quest;
+    xr_module_engine.PlatformFlag[PLATFORM_EXTENSION_REFRESHRATE] = strcasecmp(gManufacturer, "PLAY FOR DREAM") != 0;
     xr_module_renderer.ConfigInt[CONFIG_LEVEL_CPU] = cpu;
     xr_module_renderer.ConfigInt[CONFIG_LEVEL_GPU] = gpu;
     xr_module_renderer.ConfigInt[CONFIG_FRAMERATE] = refresh;
@@ -360,7 +347,8 @@ Java_com_winlator_xr_XrActivity_initFrame(JNIEnv *env, jobject obj, jboolean imm
         }
 
         // Set render canvas
-        xr_module_renderer.ConfigInt[CONFIG_VIEWPORT_CURVED] = !immersive && xr_curvedScreen;
+        xr_module_renderer.ConfigInt[CONFIG_VIEWPORT_CURVED] = !immersive && xr_curvedScreen &&
+                xr_module_engine.PlatformFlag[PLATFORM_EXTENSION_CYLINDER];
         xr_module_renderer.ConfigInt[CONFIG_SHARPENING] = xr_sharpening;
         // Neither is visible under a full projection layer anyway, and both cost frame time
         // an XrAPI VR title cannot spare, so they stay off for the whole of such a session.

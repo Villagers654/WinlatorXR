@@ -1,138 +1,81 @@
-buildscript {
-    repositories {
-        google()
-        mavenCentral()
-        gradlePluginPortal()
-    }
-    dependencies {
-        // Adjust Gradle plugin versions if needed
-        classpath 'com.android.tools.build:gradle:8.8.0'
-        classpath 'org.jetbrains.kotlin' +
-                ':kotlin-gradle-plugin:1.9.0'
-    }
-
-}
-
+// SPDX-License-Identifier: GPL-3.0-or-later
 plugins {
     id 'com.android.application'
-    alias(libs.plugins.kotlin.android)
 }
 
-
-
-tasks.register("prepareKotlinBuildScriptModel"){}
+// A host contributes its own manifest, launcher sources and resources. Native
+// code and game assets are staged separately before signing the one APK.
+def host = providers.gradleProperty('hostDir').orNull
+if (host != null) layout.buildDirectory = file(host + '/gradle-build')
 
 android {
     namespace 'com.winlator.cmod'
-
-    compileSdk 34
+    compileSdk 36
+    buildToolsVersion '37.0.0'
 
     defaultConfig {
-        applicationId "com.winlator.cmod"
-        minSdkVersion 26
+        applicationId providers.gradleProperty('hostId').getOrElse('com.winlator.cmod')
+        minSdk 29
+        targetSdk 28
+        versionName providers.gradleProperty('hostVersion').getOrElse('dawn-42')
+        versionCode providers.gradleProperty('hostVersionCode').getOrElse('24').toInteger()
+        ndk { abiFilters 'arm64-v8a' }
+    }
 
-        targetSdkVersion 28
-
-        versionCode 24
-        versionName "dawn-42"
-
-        // External native build from Winlator
-        externalNativeBuild {
-            cmake {
-                cppFlags ''
+    sourceSets {
+        main {
+            assets.srcDirs = []
+            java {
+                // No standalone launcher, user-managed containers, stores or editors.
+                exclude '**/store/**', '**/saves/**', '**/settings/**', '**/tour/**',
+                        '**/cmod/*Fragment.java', '**/MainActivity.java', '**/TerminalActivity.java',
+                        '**/audio/Midi*.java', '**/container/ShortcutCreator.java',
+                        '**/container/Game*.java', '**/container/ShortcutSource.java', '**/container/ZDriveGames.java',
+                        '**/contentdialog/Save*.java', '**/contentdialog/ShortcutSettingsDialog.java',
+                        '**/contentdialog/ContentInfoDialog.java', '**/contentdialog/ContentUntrustedDialog.java', '**/contentdialog/ImportGroupDialog.java',
+                        '**/contents/ApkUpdate.java', '**/contents/*Installer.java',
+                        '**/contents/Downloader.java', '**/contents/VrContentUpdates.java',
+                        '**/core/GuestScriptRunner.java', '**/core/DxvkProbeRunner.java',
+                        '**/core/Zip*.java', '**/core/WinlatorFilesProvider.java',
+                        '**/widget/ImagePickerView.java', '**/widget/WinetricksFloatingView.java',
+                        '**/xr/utils/GoldbergEmu.java', '**/xr/utils/VrGameScanner.java',
+                        '**/xr/utils/ModdingUtils.java', '**/xr/utils/ReshadeInstaller.java'
             }
         }
-
-
-        ndk {
-            abiFilters 'arm64-v8a'
+        if (host != null) {
+            release {
+                manifest.srcFile host + '/AndroidManifest.xml'
+                java.srcDir host + '/java'
+                res.srcDir host + '/res'
+            }
         }
     }
 
-
-    // Java versions: Winlator uses Java 17, Termux-X11 used 1.9
-    // Using 17 is typically fine (covers 1.9 features).
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
     }
 
-    // Keep Winlator’s buildTypes
     buildTypes {
-        debug {
-            minifyEnabled false
-        }
-        // If you have a release build type, add it here
-    }
-
-
-    ndkVersion '27.0.12077973'
-    externalNativeBuild {
-        cmake {
-            path 'src/main/cpp/CMakeLists.txt'
+        release {
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'runtime.pro'
+            if (host != null) proguardFile host + '/host.pro'
         }
     }
 
-
-    packagingOptions {
-        jniLibs {
-            useLegacyPackaging = true
-        }
-    }
-
-    lintOptions {
-        checkReleaseBuilds false
-        //If you want to continue even if errors found use following line
-        abortOnError false
-    }
-    kotlinOptions {
-        jvmTarget = '17'
-    }
+    packagingOptions.jniLibs.useLegacyPackaging = true
+    // There is no standalone launcher on this branch. Its host owns lint.
+    lint.checkReleaseBuilds = false
 }
 
 dependencies {
-    // Winlator’s dependencies
-    implementation 'androidx.appcompat:appcompat:1.4.0'
     implementation 'androidx.preference:preference:1.2.1'
-    implementation 'com.google.android.material:material:1.4.0'
+    implementation 'com.google.android.material:material:1.6.1'
+    implementation "com.google.android.flexbox:flexbox:3.0.0"
     implementation 'com.github.luben:zstd-jni:1.5.2-3@aar'
     implementation 'org.tukaani:xz:1.7'
     implementation 'org.apache.commons:commons-compress:1.20'
-    implementation 'androidx.activity:activity-ktx:1.4.0'
-    implementation 'androidx.fragment:fragment-ktx:1.4.0'
-    implementation files('libs/MidiSynth/MidiSynth.jar')
     implementation files('libs/Haptics/haptic_service.aar')
-    implementation 'androidx.recyclerview:recyclerview:1.2.0'
-    implementation 'com.squareup.retrofit2:retrofit:2.9.0'
-    implementation 'com.squareup.retrofit2:converter-gson:2.9.0'
-    implementation 'com.google.code.gson:gson:2.8.8'
-    implementation 'org.conscrypt:conscrypt-android:2.5.2'
-    implementation 'org.bouncycastle:bcprov-jdk15on:1.68'
-    implementation 'org.openjsse:openjsse:1.1.7'
-    implementation 'androidx.core:core:1.0.1'
-    implementation 'com.github.bumptech.glide:glide:4.11.0'
-    implementation 'com.kohlschutter.junixsocket:junixsocket-common:2.6.0'
-    implementation 'com.kohlschutter.junixsocket:junixsocket-native-common:2.6.0'
-    implementation libs.core.ktx
-    annotationProcessor 'com.github.bumptech.glide:compiler:4.11.0'
-    implementation 'com.google.android.flexbox:flexbox:3.0.0'
-    implementation 'com.google.android.material:material:1.6.1'
-
-    // Store
-    implementation files('libs/JavaSteam/javasteam-1.8.0.1-18-SNAPSHOT.jar')
-    implementation files('libs/JavaSteam/javasteam-depotdownloader-1.8.0.1-18-SNAPSHOT.jar')
-    implementation 'com.google.protobuf:protobuf-java:4.34.1'
-    implementation 'com.google.zxing:core:3.5.4'
-    implementation 'com.squareup.okhttp3:okhttp:5.3.2'
-    implementation 'com.squareup.okhttp3:okhttp-coroutines:5.3.2'
-    implementation 'com.squareup.okio:okio:3.17.0'
-    implementation 'org.apache.commons:commons-lang3:3.20.0'
-    implementation 'org.jetbrains.kotlin:kotlin-stdlib:1.9.24'
-    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-jdk8:1.11.0'
-    implementation 'org.jetbrains.kotlinx:kotlinx-serialization-core:1.9.0'
-    implementation 'org.jetbrains.kotlinx:kotlinx-serialization-json:1.9.0'
 }
-
-
-
-

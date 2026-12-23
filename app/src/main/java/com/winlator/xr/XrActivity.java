@@ -19,6 +19,9 @@
 package com.winlator.xr;
 
 import android.app.Activity;
+import android.os.Binder;
+import android.os.ResultReceiver;
+import com.winlator.cmod.EmbeddedRuntime;
 import android.app.ActivityOptions;
 import android.content.Context;
 import android.content.Intent;
@@ -43,7 +46,6 @@ import com.winlator.xr.io.XrRenderer;
 import com.winlator.xr.ui.XrContentDialog;
 import com.winlator.xr.ui.XrControllerDialog;
 import com.winlator.xr.ui.XrKeyboard;
-import com.winlator.xr.utils.ModdingUtils;
 import com.winlator.xr.utils.XrDevice;
 import com.winlator.xr.utils.XrEnvironment;
 
@@ -166,6 +168,14 @@ public class XrActivity extends XServerDisplayActivity {
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
+        // A process death ends the host session even if Wine never writes a
+        // status file. The local binder stays alive for this VR process.
+        ResultReceiver receiver = getIntent().getParcelableExtra(EmbeddedRuntime.SESSION);
+        if (receiver != null) {
+            Bundle result = new Bundle();
+            result.putBinder(EmbeddedRuntime.SESSION, new Binder());
+            receiver.send(EmbeddedRuntime.STARTED, result);
+        }
         super.onCreate(savedInstanceState);
         loadSessionSettings();
         sendManufacturer(Build.MANUFACTURER.toUpperCase());
@@ -261,15 +271,11 @@ public class XrActivity extends XServerDisplayActivity {
         if (closing) return;
         closing = true;
         LaunchReport.onSessionEnd();
-        xrInput.unload();
+        if (xrInput != null) xrInput.unload();
         shutdownXr();
 
-        Intent intent = getBaseContext().getPackageManager()
-                .getLaunchIntentForPackage(getBaseContext().getPackageName());
-        if (intent != null) {
-            intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_NEW_TASK);
-            startActivity(intent);
-        }
+        // Return to the host's existing task without relaunching its activity.
+        finishAndRemoveTask();
 
         // The XServer and Wine environment in this process is not built to start a second time
         android.os.Process.killProcess(android.os.Process.myPid());
@@ -390,17 +396,6 @@ public class XrActivity extends XServerDisplayActivity {
             case R.id.main_menu_camera:
                 adjustCamera = true;
                 ContentDialog.info(this, R.string.hint_camera_adjust, dialogInterface -> adjustCamera = false);
-                break;
-            case R.id.main_menu_reshade:
-                isImmersive = false;
-                isSBS = false;
-                XrKeyboard.sendKey(XKeycode.KEY_HOME);
-                break;
-            case R.id.main_menu_opentrack:
-                // OpenTrack lives in the tray, so the helper clicks its tray icon to show the window (restarting it if closed)
-                isImmersive = false;
-                isSBS = false;
-                getWinHandler().exec(ModdingUtils.getTrayToggleForTrackIR());
                 break;
         }
     }

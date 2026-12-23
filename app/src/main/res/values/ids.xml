@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- IDs used by the bundled preference layout overrides. -->
+<resources>
+    <item type="id" name="spinner" />
+    <item type="id" name="recycler_view" />
+    <item type="id" name="seekbar" />
+    <item type="id" name="seekbar_value" />
+    <item type="id" name="switchWidget" />
+</resources>

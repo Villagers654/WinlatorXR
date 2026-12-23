@@ -89,7 +89,9 @@ public class XrDevice {
         } else if (Build.MANUFACTURER.compareToIgnoreCase("META") == 0) {
             return MetaQuest.class;
         } else {
-            return null;
+            // Hosts launch this activity only on an Android OpenXR headset.
+            // Devices without a vendor-specific activity use the shared loader.
+            return com.winlator.xr.XrActivity.class;
         }
     }
 

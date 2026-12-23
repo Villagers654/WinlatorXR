@@ -46,8 +46,6 @@ import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 
-import androidx.activity.result.ActivityResultLauncher;
-import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.appcompat.app.AppCompatActivity;
@@ -59,7 +57,6 @@ import androidx.recyclerview.widget.RecyclerView;
 
 import com.google.android.material.navigation.NavigationView;
 import com.winlator.cmod.contentdialog.NavigationDialog;
-import com.winlator.cmod.settings.SettingsFragment;
 import com.winlator.xr.XrActivity;
 import com.winlator.xr.api.XrAPI;
 import com.winlator.cmod.box86_64.rc.RCFile;
@@ -106,15 +103,12 @@ import com.winlator.cmod.inputcontrols.InputControlsManager;
 import com.winlator.cmod.inputcontrols.MotionControls;
 import com.winlator.cmod.math.Mathf;
 import com.winlator.cmod.math.XForm;
-import com.winlator.cmod.audio.MidiHandler;
-import com.winlator.cmod.audio.MidiManager;
 import com.winlator.cmod.renderer.GLRenderer;
 import com.winlator.cmod.widget.FrameRating;
 import com.winlator.cmod.widget.InputControlsView;
 import com.winlator.cmod.widget.LogView;
 import com.winlator.cmod.widget.MagnifierView;
 import com.winlator.cmod.widget.TouchpadView;
-import com.winlator.cmod.widget.WinetricksFloatingView;
 import com.winlator.cmod.widget.XServerView;
 import com.winlator.cmod.winhandler.MouseEventFlags;
 import com.winlator.cmod.winhandler.TaskManagerDialog;
@@ -140,8 +134,6 @@ import com.winlator.cmod.xserver.XServer;
 import com.winlator.xr.io.XrRenderer;
 import com.winlator.xr.ui.XrStartupDialog;
 import com.winlator.xr.ui.XrDialog;
-import com.winlator.xr.utils.GoldbergEmu;
-import com.winlator.xr.utils.ModdingUtils;
 import com.winlator.xr.utils.PcvrRuntime;
 
 import org.json.JSONArray;
@@ -160,13 +152,11 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Executors;
 
-import cn.sherlock.com.sun.media.sound.SF2Soundbank;
 
 public class XServerDisplayActivity extends AppCompatActivity implements NavigationView.OnNavigationItemSelectedListener {
     private XServerView xServerView;
@@ -180,14 +170,12 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
     private InputControlsManager inputControlsManager;
     private ImageFs imageFs;
     protected FrameRating frameRating = null;
-    private Runnable editInputControlsCallback;
     private Shortcut shortcut;
     private String graphicsDriver = Container.DEFAULT_GRAPHICS_DRIVER;
     private HashMap<String, String> graphicsDriverConfig;
     private String audioDriver = Container.DEFAULT_AUDIO_DRIVER;
     private String emulator = Container.DEFAULT_EMULATOR;
     private String dxwrapper = Container.DEFAULT_DXWRAPPER;
-    private String ddrawrapper = Container.DEFAULT_DDRAWRAPPER;
     private KeyValueSet dxwrapperConfig;
     private String startupSelection;
     private WineInfo wineInfo;
@@ -207,8 +195,6 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
     private final float[] xform = XForm.getInstance();
     private ContentsManager contentsManager;
     private boolean navigationFocused = false;
-    private MidiHandler midiHandler;
-    private String midiSoundFont = "";
     private String lc_all = "";
     private String vkbasaltConfig = "";
     private PreloaderDialog preloaderDialog = null;
@@ -247,7 +233,6 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
     private Win32AppWorkarounds win32AppWorkarounds;
     private EnvVars overrideEnvVars;
 
-    private WinetricksFloatingView winetricksFloatingView;
 
     private boolean capturePointerOnNextFocus = false;
 
@@ -258,14 +243,6 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
     private AudioDeviceCallback audioDeviceCallback;
     private AudioManager audioManager;
 
-    private static final String[] MEDIACONV_ENV_VARS = {
-            "MEDIACONV_AUDIO_DUMP_FILE=/data/data/com.winlator.cmod/files/imagefs/home/xuser/audio.dmp",
-            "MEDIACONV_VIDEO_DUMP_FILE=/data/data/com.winlator.cmod/files/imagefs/home/xuser/video.dmp",
-            "MEDIACONV_VIDEO_TRANSCODED_FILE=/data/data/com.winlator.cmod/files/imagefs/home/xuser/transcoded.mkv",
-            "MEDIACONV_AUDIO_TRANSCODED_FILE=/data/data/com.winlator.cmod/files/imagefs/home/xuser/transcoded.wav",
-            "MEDIACONV_BLANK_AUDIO_FILE=/data/data/com.winlator.cmod/files/imagefs/home/xuser/blank.wav",
-            "MEDIACONV_BLANK_VIDEO_FILE=/data/data/com.winlator.cmod/files/imagefs/home/xuser/blank.mkv",
-    };
 
 
     @Override
@@ -520,10 +497,6 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
 
         enableLogs = preferences.getBoolean("enable_wine_debug", false)
                 || preferences.getBoolean("enable_box86_64_logs", false);
-        useReshade = XrActivity.isEnabled(this) &&(shortcut != null) &&
-                (Integer.parseInt(shortcut.getExtra("useReshade", "0")) > 0);
-        useTrackIR = XrActivity.isEnabled(this) && (shortcut != null) && shortcut.getExtra("useTrackIR", "0").equals("1");
-
         firstTimeBoot = container.getExtra("appVersion").isEmpty();
 
         String wineVersion = container.getWineVersion();
@@ -555,16 +528,6 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
             Log.d("XServerDisplayActivity", "No valid secondary executable or delay is zero, skipping scheduling.");
         }
 
-        // Setup TrackIR emulation
-        try {
-            ModdingUtils.unpackTrackIR(this);
-            if ((winHandler != null) && (shortcut != null) && shortcut.getExtra("useTrackIR", "0").equals("1")) {
-                winHandler.exec(ModdingUtils.getRuntimeForTrackIR());
-            }
-        } catch (Exception e) {
-            e.printStackTrace();
-        }
-
         // Setup autoclose
         if (XrActivity.isEnabled(this)) {
             XrRenderer.autoclose = shortcut == null || shortcut.getExtra("autoclose", "1").equals("1");
@@ -574,9 +537,7 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
         String graphicsDriverConfig = container.getGraphicsDriverConfig();
         audioDriver = container.getAudioDriver();
         emulator = container.getEmulator();
-        midiSoundFont = container.getMIDISoundFont();
         dxwrapper = container.getDXWrapper();
-        ddrawrapper = container.getDDrawWrapper();
         String dxwrapperConfig = container.getDXWrapperConfig();
         screenSize = container.getScreenSize();
         winHandler.setInputType((byte) container.getInputType());
@@ -593,7 +554,6 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
             audioDriver = shortcut.getExtra("audioDriver", container.getAudioDriver());
             emulator = shortcut.getExtra("emulator", container.getEmulator());
             dxwrapper = shortcut.getExtra("dxwrapper", container.getDXWrapper());
-            ddrawrapper = shortcut.getExtra("ddrawrapper", container.getDDrawWrapper());
             dxwrapperConfig = shortcut.getExtra("dxwrapperConfig", container.getDXWrapperConfig());
             screenSize = shortcut.getExtra("screenSize", container.getScreenSize());
             lc_all = shortcut.getExtra("lc_all", container.getLC_ALL());
@@ -696,33 +656,6 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
                 changeFrameRatingVisibility(window, null);
             }
         });
-
-        if (!midiSoundFont.equals("")) {
-            InputStream in = null;
-            InputStream finalIn = in;
-            MidiManager.OnMidiLoadedCallback callback = new MidiManager.OnMidiLoadedCallback() {
-                @Override
-                public void onSuccess(SF2Soundbank soundbank) {
-                    midiHandler = new MidiHandler();
-                    midiHandler.setSoundBank(soundbank);
-                    midiHandler.start();
-                }
-
-                @Override
-                public void onFailed(Exception e) {
-                    try {
-                        finalIn.close();
-                    } catch (Exception e2) {}
-                }
-            };
-            try {
-                if (midiSoundFont.equals(MidiManager.DEFAULT_SF2_FILE)) {
-                    in = getAssets().open(MidiManager.SF2_ASSETS_DIR + "/" + midiSoundFont);
-                    MidiManager.load(in, callback);
-                } else
-                    MidiManager.load(new File(MidiManager.getSoundFontDir(this), midiSoundFont), callback);
-            } catch (Exception e) {}
-        }
 
         // Check if a profile is defined by the shortcut
         String controlsProfile = shortcut != null ? shortcut.getExtra("controlsProfile", "") : "";
@@ -923,18 +856,6 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
 //        decorView.setPointerIcon(transparentCursorIcon);
 //    }
     @Override
-    protected void onActivityResult(int requestCode, int resultCode, @Nullable Intent data) {
-        super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode == MainActivity.EDIT_INPUT_CONTROLS_REQUEST_CODE && resultCode == Activity.RESULT_OK) {
-            if (editInputControlsCallback != null) {
-                editInputControlsCallback.run();
-                editInputControlsCallback = null;
-            }
-        }
-    }
-
-
-    @Override
     public void onResume() {
         super.onResume();
         boolean gyroEnabled = SessionSettings.getBoolean(this, "gyro_enabled", MotionControls.DEFAULT_ENABLED);
@@ -1037,18 +958,16 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
             handler.removeCallbacks(savePlaytimeRunnable);
             LaunchReport.onSessionEnd();
 
-            if (midiHandler != null) midiHandler.stop();
             if (sensorManager != null) sensorManager.unregisterListener(gyroListener);
             if (environment != null) environment.stopEnvironmentComponents();
-            if (midiHandler != null) midiHandler.stop();
             if (winHandler != null) winHandler.stop();
             if (wineRequestHandler != null) wineRequestHandler.stop();
             ProcessHelper.terminateAllWineProcesses();
 
             // Finish the activity on the main UI thread
             runOnUiThread(() -> {
-            preloaderDialog.close();
-            AppUtils.restartApplication(getApplicationContext());
+                preloaderDialog.close();
+                finishAndRemoveTask();
                 });
             });
         }, 1000);
@@ -1095,8 +1014,6 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
 
     private LayoutAnimationController navLayoutAnim;
 
-    private boolean useReshade = false;
-    private boolean useTrackIR = false;
     private boolean enableLogs = false;
     private boolean allowMagnifier = true;
 
@@ -1221,8 +1138,7 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
     };
 
     private static final int[] SYSTEM_IDS = {
-            R.id.main_menu_task_manager,
-            R.id.main_menu_terminal
+            R.id.main_menu_task_manager
     };
 
 
@@ -1439,10 +1355,6 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
                 Menu advancedMenu = ((NavigationView)findViewById(R.id.NavigationAdvanced)).getMenu();
                 advancedMenu.findItem(R.id.main_menu_logs).setVisible(enableLogs);
                 advancedMenu.findItem(R.id.main_menu_logs).setEnabled(enableLogs);
-                advancedMenu.findItem(R.id.main_menu_reshade).setVisible(useReshade);
-                advancedMenu.findItem(R.id.main_menu_reshade).setEnabled(useReshade);
-                advancedMenu.findItem(R.id.main_menu_opentrack).setVisible(useTrackIR);
-                advancedMenu.findItem(R.id.main_menu_opentrack).setEnabled(useTrackIR);
                 advancedMenu.findItem(R.id.main_menu_camera).setVisible(XrActivity.isVR);
                 advancedMenu.findItem(R.id.main_menu_camera).setEnabled(XrActivity.isVR);
                 new NavigationAdvDialog(this).show();
@@ -1509,11 +1421,6 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
                 return true;
 
 
-            case R.id.main_menu_terminal:
-                openTerminal();
-                drawerLayout.closeDrawers();
-                return true;
-
             case R.id.main_menu_exit:
                 exitApp();
                 return true;
@@ -1527,11 +1434,6 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
     }
 
 
-
-    private void openTerminal() {
-        Intent intent = new Intent(this, TerminalActivity.class);
-        startActivity(intent);
-    }
 
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
@@ -1605,16 +1507,6 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
             containerDataChanged = true;
         }
 
-        String ddrawrapper = this.ddrawrapper;
-
-        if (!ddrawrapper.equals(container.getExtra("ddrawrapper"))) {
-            extractDDrawrapperFiles(ddrawrapper);
-            container.putExtra("ddrawrapper", ddrawrapper);
-            containerDataChanged = true;
-        }
-
-        if (ddrawrapper.equals("cnc-ddraw")) envVars.put("CNC_DDRAW_CONFIG_FILE", "C:\\windows\\syswow64\\ddraw.ini");
-
         String wincomponents = container.getWinComponents();
         if (!wincomponents.equals(container.getExtra("wincomponents"))) {
             extractWinComponentFiles();
@@ -1631,8 +1523,6 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
 
         WineStartMenuCreator.create(this, container);
         WineUtils.createDosdevicesSymlinks(container);
-        GoldbergEmu.clearStaleLoaderRegistry(new File(container.getRootDir(), ".wine"));
-        if (shortcut != null) GoldbergEmu.writeFriendIps(this, shortcut);
         // A container launch with no shortcut takes the container's own VR options
         if (shortcut != null)
             PcvrRuntime.apply(this, container, PcvrRuntime.isEnabled(shortcut), PcvrRuntime.isDirectTransport(shortcut),
@@ -1667,7 +1557,7 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
 //        Log.d("Winetricks", "WINEPREFIX: " + imageFs.wineprefix);
 
         boolean enableWineDebug = preferences.getBoolean("enable_wine_debug", false);
-        String wineDebugChannels = preferences.getString("wine_debug_channels", SettingsFragment.DEFAULT_WINE_DEBUG_CHANNELS);
+        String wineDebugChannels = preferences.getString("wine_debug_channels", "warn,err,fixme");
         envVars.put("WINEDEBUG", enableWineDebug && !wineDebugChannels.isEmpty()
                 ? "+" + wineDebugChannels.replace(",", ",+")
                 // The launch report needs the errors that say why a game did not start
@@ -1682,20 +1572,6 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
                 XrAPI.writeSystemInfo();
             } catch (Exception e) {
                 Log.e("XServerDisplayActivity", "Failed to write XR system info", e);
-            }
-        }
-
-        // Setup reshade
-        if (shortcut != null) {
-            try {
-                File exeFile = ModdingUtils.getLocalExeFile(imageFs, shortcut.getFullExecutable(), shortcut.container);
-                File dst = exeFile != null ? exeFile.getParentFile() : null;
-                int reshade = Integer.parseInt(shortcut.getExtra("useReshade", "0"));
-                if (reshade != 3) {
-                    ModdingUtils.updateReshade(this, dst, reshade > 0, reshade == 2, reshade == 4);
-                }
-            } catch (Exception e) {
-                e.printStackTrace();
             }
         }
 
@@ -1739,12 +1615,6 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
             // Merge in shortcut environment variables if present
             if (shortcut != null) envVars.putAll(shortcut.getExtra("envVars"));
 
-            // ReShade for OpenGL sits beside the game as opengl32.dll and has to be loaded ahead of Wine's own
-            if (shortcut != null && shortcut.getExtra("useReshade", "0").equals("4")) {
-                String dllOverrides = envVars.get("WINEDLLOVERRIDES");
-                envVars.put("WINEDLLOVERRIDES", dllOverrides.isEmpty() ? "opengl32=n,b" : dllOverrides + ";opengl32=n,b");
-            }
-
             // If WINEESYNC is not defined, default to "1"
             if (!envVars.has("WINEESYNC")) {
                 envVars.put("WINEESYNC", "1");
@@ -1780,7 +1650,7 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
             for (String envVar : Container.MEDIACONV_ENV_VARS) {
                 String[] parts = envVar.split("=", 2);
                 if (parts.length == 2) {
-                    envVars.put(parts[0], parts[1]);
+                    envVars.put(parts[0], new File(imageFs.home_path, parts[1]).getPath());
                 }
             }
         }
@@ -2058,16 +1928,6 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
 
 
 
-    private ActivityResultLauncher<Intent> controlsEitorActivityResultLauncher = registerForActivityResult(
-            new ActivityResultContracts.StartActivityForResult(),
-            result -> {
-                if (editInputControlsCallback != null) {
-                    editInputControlsCallback.run();
-                    editInputControlsCallback = null;
-                }
-            }
-    );
-
     private String parseShortcutNameFromDesktopFile(File desktopFile) {
         String shortcutName = "";
         if (desktopFile.exists()) {
@@ -2155,19 +2015,7 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
             else hideInputControls();
         };
 
-        dialog.findViewById(R.id.BTSettings).setOnClickListener((v) -> {
-            int position = sProfile.getSelectedItemPosition();
-            Intent intent = new Intent(this, MainActivity.class);
-            intent.putExtra("edit_input_controls", true);
-            intent.putExtra("selected_profile_id", position > 0 ? inputControlsManager.getProfiles().get(position - 1).id : 0);
-            editInputControlsCallback = () -> {
-                hideInputControls();
-                inputControlsManager.loadProfiles(true);
-                loadProfileSpinner.run();
-                updateProfile.run();
-            };
-            controlsEitorActivityResultLauncher.launch(intent);
-        });
+        dialog.findViewById(R.id.BTSettings).setVisibility(View.GONE);
 
         // Applied however the dialog closes, since the thumbstick close in XR is a back press
         dialog.setOnDismissListener(d -> {
@@ -2530,8 +2378,6 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
         }
 
         // Check if the floating view is visible and forward the key event to it**
-//        if (winetricksFloatingView != null && winetricksFloatingView.getVisibility() == View.VISIBLE) {
-//            if (winetricksFloatingView.dispatchKeyEvent(event)) {
 //                return true; // Indicate the floating view handled the event
 //            }
 //        }
@@ -2557,8 +2403,8 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
 
         if (dxwrapper.contains("vkd3d")) {
             ContentProfile profile = contentsManager.getProfileByEntryName(dxwrapper);
-            Log.d(TAG, "Extracting DXVK 2.4.1");
-            TarCompressorUtils.extract(TarCompressorUtils.Type.ZSTD, this, "dxwrapper/dxvk-2.4.1" + ".tzst", windowsDir, onExtractFileListener);
+            TarCompressorUtils.extract(TarCompressorUtils.Type.ZSTD, this,
+                    "dxwrapper/dxvk-" + DefaultVersion.PROTON11_DXVK + ".tzst", windowsDir, onExtractFileListener);
             if (profile != null) {
                 Log.d(TAG, "Applying user-defined VKD3D content profile: " + dxwrapper);
                 contentsManager.applyContent(profile);
@@ -2578,66 +2424,11 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
                 Log.d(TAG, "Extracting fallback DXVK .tzst archive: " + dxwrapper);
                 TarCompressorUtils.extract(TarCompressorUtils.Type.ZSTD, this, "dxwrapper/" + dxwrapper + ".tzst", windowsDir, onExtractFileListener);
 
-                if (compareVersion(StringUtils.parseNumber(dxwrapper), "2.4") < 0) {
-                    Log.d(TAG, "Extracting d8vk as part of DXVK version " + dxwrapper);
-                    TarCompressorUtils.extract(TarCompressorUtils.Type.ZSTD, this, "dxwrapper/d8vk-" + DefaultVersion.D8VK + ".tzst", windowsDir, onExtractFileListener);
-                }
             }
         } else if (dxwrapper.contains("wined3d")) {
             Log.d(TAG, "Restoring original DLL files for wined3d.");
             restoreOriginalDllFiles(dlls);
         }
-    }
-
-    private void extractDDrawrapperFiles(String ddrawrapper) {
-        final String[] dlls = {"ddraw.dll","d3dimm.dll"};
-        final String[] glideDlls = {"glide.dll", "glide2x.dll", "glide3x.dll", "3DfxSpl.dll", "3DfxSpl2.dll", "3DfxSpl3.dll"};
-
-        File rootDir = imageFs.getRootDir();
-        File windowsDir = new File(rootDir, ImageFs.WINEPREFIX + "/drive_c/windows");
-
-        Log.d("XServerDisplayActivity", "Deleting glide dlls before extraction");
-        for (String glideDLL : glideDlls) {
-            FileUtils.delete(new File(windowsDir + "/syswow64/" + glideDLL));
-        }
-
-        if (ddrawrapper.equals("wined3d")) {
-            Log.d("XserverDisplayActivity", "Restoring original dlls for WineD3D");
-            restoreOriginalDllFiles(dlls);
-        }
-        else {
-            if (ddrawrapper.startsWith("d7vk")) {
-                // D7VK hands the DirectDraw calls it doesn't implement (2D/GDI) to Wine's own
-                // ddraw, which it looks for as ddraw_.dll next to itself.
-                restoreOriginalDllFiles(dlls);
-                File syswow64Dir = new File(windowsDir, "syswow64");
-                FileUtils.copy(new File(syswow64Dir, "ddraw.dll"), new File(syswow64Dir, "ddraw_.dll"));
-            }
-            Log.d("XServerDisplayActivity", "Extracting ddrawrapper " + ddrawrapper);
-            TarCompressorUtils.extract(TarCompressorUtils.Type.ZSTD, this, "ddrawrapper/" + ddrawrapper + ".tzst", windowsDir, onExtractFileListener);
-        }
-
-        Log.d("XServerDisplayActivity", "Extracting nglide wrapper");
-        TarCompressorUtils.extract(TarCompressorUtils.Type.ZSTD, this, "ddrawrapper/nglide.tzst", windowsDir, onExtractFileListener);
-    }
-
-    private static int compareVersion(String varA, String varB) {
-        final String[] levelsA = varA.split("\\.");
-        final String[] levelsB = varB.split("\\.");
-        int minLen = Math.min(levelsA.length, levelsB.length);
-        int numA, numB;
-
-        for (int i = 0; i < minLen; i++) {
-            numA = Integer.parseInt(levelsA[i]);
-            numB = Integer.parseInt(levelsB[i]);
-            if (numA != numB)
-                return numA - numB;
-        }
-
-        if (levelsA.length != levelsB.length)
-            return levelsA.length - levelsB.length;
-
-        return 0;
     }
 
     private void extractWinComponentFiles() {
@@ -2735,7 +2526,6 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
                     filename = filename.substring(0, spaceIndex);
                 }
 
-                // Goldberg's ColdClientLoader sits beside the game's exe and starts it (see GoldbergEmu)
                 String loader = shortcut.getExtra("goldbergLoader");
                 if (!loader.isEmpty()) filename = loader;
 

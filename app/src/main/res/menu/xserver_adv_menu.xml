@@ -5,10 +5,6 @@
         android:title="@string/task_manager"
         android:icon="@drawable/icon_task_manager" />
     <item
-        android:id="@+id/main_menu_terminal"
-        android:title="@string/debug_terminal"
-        android:icon="@drawable/icon_env_var" />
-    <item
         android:id="@+id/main_menu_logs"
         android:title="@string/logs"
         android:icon="@drawable/icon_debug" />
@@ -16,12 +12,4 @@
         android:id="@+id/main_menu_camera"
         android:title="@string/camera_adjust"
         android:icon="@drawable/icon_camera" />
-    <item
-        android:id="@+id/main_menu_reshade"
-        android:title="@string/reshade"
-        android:icon="@drawable/icon_popup_menu_bring_to_front" />
-    <item
-        android:id="@+id/main_menu_opentrack"
-        android:title="@string/opentrack"
-        android:icon="@drawable/icon_popup_menu_bring_to_front" />
 </menu>

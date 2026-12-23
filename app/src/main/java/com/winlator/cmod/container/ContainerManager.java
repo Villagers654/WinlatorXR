@@ -7,7 +7,6 @@ import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
 
-import com.winlator.cmod.MainActivity;
 import com.winlator.cmod.R;
 import com.winlator.cmod.contents.ContentProfile;
 import com.winlator.cmod.contents.ContentsManager;
@@ -133,7 +132,7 @@ public class ContainerManager {
         });
     }
 
-    private Container createContainer(JSONObject data, ContentsManager contentsManager) {
+    public Container createContainer(JSONObject data, ContentsManager contentsManager) {
         try {
             int id = maxContainerId + 1;
             data.put("id", id);
@@ -666,7 +665,7 @@ public class ContainerManager {
                     // Compresses the whole container directory (config + prefix), so the .container
                     // settings travel with the image and are restored on import.
                     TarCompressorUtils.compress(TarCompressorUtils.Type.ZSTD, container.getRootDir(), imageFile,
-                            MainActivity.CONTAINER_PATTERN_COMPRESSION_LEVEL);
+                            9);
 
                     if (imageFile.isFile() && imageFile.length() > 0) {
                         result = imageFile;

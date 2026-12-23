@@ -10,14 +10,12 @@ import android.util.Log;
 import androidx.preference.PreferenceManager;
 
 import com.winlator.cmod.box86_64.Box86_64Preset;
-import com.winlator.cmod.box86_64.Box86_64PresetManager;
 import com.winlator.cmod.container.Container;
 import com.winlator.cmod.container.Shortcut;
 import com.winlator.cmod.contents.ContentProfile;
 import com.winlator.cmod.contents.ContentsManager;
 import com.winlator.cmod.core.Callback;
 import com.winlator.cmod.core.EnvVars;
-import com.winlator.cmod.core.FileUtils;
 import com.winlator.cmod.core.ProcessHelper;
 import com.winlator.cmod.core.TarCompressorUtils;
 import com.winlator.cmod.core.WineInfo;
@@ -64,76 +62,17 @@ public class BionicProgramLauncherComponent extends GuestProgramLauncherComponen
     public void setContainer(Container container) { this.container = container; }
 
 
-    private void extractBox86_64Files() {
-        ImageFs imageFs = environment.getImageFs();
-        Context context = environment.getContext();
-        String box64Version = container.getBox64Version();
-
-        if (shortcut != null) {
-            box64Version = shortcut.getExtra("box64Version", shortcut.container.getBox64Version());
-        }
-
-        Log.i("BionicProgramLauncherComponent", "Extracting required box64 version: " + box64Version);
-        File rootDir = imageFs.getRootDir();
-
-        // No more version check, just extract directly.
-        ContentProfile profile = contentsManager.getProfileByEntryName("box64-" + box64Version);
-        if (profile != null) {
-            contentsManager.applyContent(profile);
-        } else {
-            TarCompressorUtils.extract(TarCompressorUtils.Type.ZSTD, context, "box86_64/box64-" + box64Version + ".tzst", rootDir);
-        }
-
-        // Update the metadata so the container knows which version is installed.
-        container.putExtra("box64Version", box64Version);
+    private void installFexCore() {
+        String version = container.getFEXCoreVersion();
+        File target = new File(container.getRootDir(), ".wine/drive_c/windows/system32");
+        if (version.equals(container.getExtra("fexcoreVersion")) &&
+                new File(target, "libarm64ecfex.dll").isFile() &&
+                new File(target, "libwow64fex.dll").isFile()) return;
+        if (!TarCompressorUtils.extract(TarCompressorUtils.Type.ZSTD, environment.getContext(),
+                "fexcore/fexcore-" + version + ".tzst", target))
+            throw new IllegalStateException("Could not install FEXCore");
+        container.putExtra("fexcoreVersion", version);
         container.saveData();
-
-        // Set execute permissions.
-        File box64File = new File(rootDir, "usr/bin/box64");
-        if (box64File.exists()) {
-            FileUtils.chmod(box64File, 0755);
-        }
-    }
-
-
-
-    private void extractEmulatorsDlls() {;
-        Context context = environment.getContext();
-        File rootDir = environment.getImageFs().getRootDir();
-        File system32dir = new File(rootDir + "/home/xuser/.wine/drive_c/windows/system32");
-        boolean containerDataChanged = false;
-
-        String wowbox64Version = container.getBox64Version();
-        String fexcoreVersion = container.getFEXCoreVersion();
-
-        if (shortcut != null) {
-            wowbox64Version = shortcut.getExtra("box64Version", shortcut.container.getBox64Version());
-            fexcoreVersion = shortcut.getExtra("fexcoreVersion", shortcut.container.getFEXCoreVersion());
-        }
-
-        Log.d("BionicProgramLauncherComponent", "box64Version in use: " + wowbox64Version);
-        Log.d("BionicProgramLauncherComponent", "fexcoreVersion in use: " + fexcoreVersion);
-
-        if (!wowbox64Version.equals(container.getExtra("box64Version"))) {
-            ContentProfile profile = contentsManager.getProfileByEntryName("wowbox64-" + wowbox64Version);
-            if (profile != null)
-                contentsManager.applyContent(profile);
-            else
-                TarCompressorUtils.extract(TarCompressorUtils.Type.ZSTD, environment.getContext(), "wowbox64/wowbox64-" + wowbox64Version + ".tzst", system32dir);
-            container.putExtra("box64Version", wowbox64Version);
-            containerDataChanged = true;
-        }
-
-        if (!fexcoreVersion.equals(container.getExtra("fexcoreVersion"))) {
-            ContentProfile profile = contentsManager.getProfileByEntryName("fexcore-" + fexcoreVersion);
-            if (profile != null)
-                contentsManager.applyContent(profile);
-            else
-                TarCompressorUtils.extract(TarCompressorUtils.Type.ZSTD, environment.getContext(), "fexcore/fexcore-" + fexcoreVersion + ".tzst", system32dir);
-            container.putExtra("fexcoreVersion", fexcoreVersion);
-            containerDataChanged = true;
-        }
-        if (containerDataChanged) container.saveData();
     }
 
     public BionicProgramLauncherComponent(ContentsManager contentsManager, ContentProfile wineProfile, Shortcut shortcut) {
@@ -145,16 +84,7 @@ public class BionicProgramLauncherComponent extends GuestProgramLauncherComponen
     @Override
     public void start() {
         synchronized (lock) {
-            if (wineInfo.isArm64EC())
-                extractEmulatorsDlls();
-            else
-                extractBox86_64Files();
-//            checkDependencies();
-            // If we end up needing to inject winebus.so into user installed contents
-//            EvshimPatcher.patchWineTree(
-//                    environment.getContext(),
-//                    new File(environment.getImageFs().getWinePath()),
-//                    wineInfo.isArm64EC());
+            installFexCore();
             pid = execGuestProgram();
         }
     }
@@ -219,21 +149,11 @@ public class BionicProgramLauncherComponent extends GuestProgramLauncherComponen
 
     private int execGuestProgram() {
 
-        // final int MAX_PLAYERS = 1; // old static method
-
+        File padDir = new File(environment.getImageFs().getRootDir(), "tmp");
         // Get the number of enabled players directly from ControllerManager.
         final int enabledPlayerCount = ControllerManager.getInstance().getEnabledPlayerCount();
         for (int i = 0; i < enabledPlayerCount; i++) {
-            String memPath;
-            if (i == 0) {
-                // Player 1 uses the original, non-numbered path that is known to work.
-                memPath = "/data/data/com.winlator.cmod/files/imagefs/tmp/gamepad.mem";
-            } else {
-                // Players 2, 3, 4 use a 1-based index.
-                memPath = "/data/data/com.winlator.cmod/files/imagefs/tmp/gamepad" + i + ".mem";
-            }
-
-            File memFile = new File(memPath);
+            File memFile = new File(padDir, "gamepad" + (i == 0 ? "" : i) + ".mem");
             memFile.getParentFile().mkdirs();
             try (RandomAccessFile raf = new RandomAccessFile(memFile, "rw")) {
                 raf.setLength(64);
@@ -248,7 +168,6 @@ public class BionicProgramLauncherComponent extends GuestProgramLauncherComponen
         File rootDir = imageFs.getRootDir();
 
         SharedPreferences preferences = PreferenceManager.getDefaultSharedPreferences(context);
-        boolean enableBox86_64Logs = preferences.getBoolean("enable_box86_64_logs", false);
         boolean openWithAndroidBrowser = preferences.getBoolean("open_with_android_browser", false);
         boolean shareAndroidClipboard = preferences.getBoolean("share_android_clipboard", false);
         boolean enablePebLogs = preferences.getBoolean("enable_peb_logs", false);
@@ -270,16 +189,7 @@ public class BionicProgramLauncherComponent extends GuestProgramLauncherComponen
         envVars.put("EVSHIM_MAX_PLAYERS", String.valueOf(enabledPlayerCount));
 
 
-        if (true) {
-
-            envVars.put("EVSHIM_SHM_ID", 1);
-
-        }
-
-        addBox64EnvVars(envVars, enableBox86_64Logs);
-
-        if (envVars.get("BOX64_MMAP32").equals("1") && !wineInfo.isArm64EC())
-            envVars.put("WRAPPER_DISABLE_PLACED", "1");
+        envVars.put("EVSHIM_SHM_ID", 1);
 
         // Setting up essential environment variables for Wine
         envVars.put("HOME", imageFs.home_path);
@@ -331,28 +241,11 @@ public class BionicProgramLauncherComponent extends GuestProgramLauncherComponen
         envVars.put("ANDROID_RESOLV_DNS", primaryDNS);
         envVars.put("WINE_NEW_NDIS", "1");
         
-        String ld_preload = "";
-        
-        // Check for specific shared memory libraries
-//        if ((new File(imageFs.getLibDir(), "libandroid-sysvshm.so")).exists()){
-//            ld_preload = imageFs.getLibDir() + "/libandroid-sysvshm.so";
-//        }
-
-        //String nativeDir = context.getApplicationInfo().nativeLibraryDir; // e.g. /data/app/…/lib/arm64
-
+        String libDir = context.getApplicationInfo().nativeLibraryDir;
+        String kgslShimPath = libDir + "/libkgsl_turnip_shim.so";
         String sysvPath = imageFs.getLibDir() + "/libandroid-sysvshm.so";
-
-        String evshimPath = imageFs.getLibDir() + "/libevshim.so";
-
-        // No SDL/imagefs dependency, so (unlike evshim) this can be preloaded straight
-        // from the APK's own bionic-ABI native lib dir without a tzst packaging step.
-        String kgslShimPath = context.getApplicationInfo().nativeLibraryDir + "/libkgsl_turnip_shim.so";
-
-
-        if (new File(sysvPath).exists()) ld_preload += sysvPath;
-
-
-        ld_preload += ":" + evshimPath;
+        String ld_preload = (new File(sysvPath).exists() ? sysvPath + ":" : "") + libDir + "/libevshim.so";
+        envVars.put("EVSHIM_GAMEPAD_DIR", padDir.getPath());
 
         // Confirmed a no-op no matter what (tries the real ioctl first), but scope it to
         // Quest 3/3S by default anyway to keep it out of every other device's process.
@@ -382,37 +275,10 @@ public class BionicProgramLauncherComponent extends GuestProgramLauncherComponen
             envVars.putAll(this.envVars);
         }
 
-        String emulator = container.getEmulator();
-        if (shortcut != null)
-            emulator = shortcut.getExtra("emulator", container.getEmulator());
-
-        // Construct the command without Box64 to the Wine executable
-        String command = "";
-        String overriddenCommand = envVars.get("GUEST_PROGRAM_LAUNCHER_COMMAND");
-        if (!overriddenCommand.isEmpty()) {
-            String[] parts = overriddenCommand.split(";");
-            for (String part : parts)
-                command += part + " ";
-            command = command.trim();
-        }
-        else {
-            if (wineInfo.isArm64EC()) {
-                command = winePath + "/" + guestExecutable;
-                if (emulator.toLowerCase().equals("fexcore"))
-                    envVars.put("HODLL", "libwow64fex.dll");
-                else
-                    envVars.put("HODLL", "wowbox64.dll");
-            }
-            else
-                command = imageFs.getBinDir() + "/box64 " + guestExecutable;
-        }
-
-        // **Maybe remove this: Set execute permissions for box64 if necessary (Glibc/Proot artifact)
-        File box64File = new File(rootDir, "/usr/bin/box64");
-        if (box64File.exists()) {
-            FileUtils.chmod(box64File, 0755);
-        }
-
+        // This runtime always uses the ARM64EC Proton build and FEXCore for
+        // both guest architectures. Do not honor an arbitrary host command.
+        envVars.put("HODLL", "libwow64fex.dll");
+        String command = winePath + "/" + guestExecutable;
         return ProcessHelper.exec(command, envVars.toStringArray(), rootDir, (status) -> {
             synchronized (lock) {
                 pid = -1;
@@ -424,19 +290,7 @@ public class BionicProgramLauncherComponent extends GuestProgramLauncherComponen
         });
     }
 
-    private void addBox64EnvVars(EnvVars envVars, boolean enableLogs) {
-        envVars.put("BOX64_NOBANNER", ProcessHelper.PRINT_DEBUG && enableLogs ? "0" : "1");
-        envVars.put("BOX64_DYNAREC", "1");
-
-        if (enableLogs) {
-            envVars.put("BOX64_LOG", "1");
-            envVars.put("BOX64_DYNAREC_MISSING", "1");
-        }
-
-        envVars.putAll(Box86_64PresetManager.getEnvVars("box64", environment.getContext(), box64Preset));
-        envVars.put("BOX64_X11GLX", "1");
-    }
-
+    @Override
     public void suspendProcess() {
         synchronized (lock) {
             if (pid != -1) ProcessHelper.suspendProcess(pid);

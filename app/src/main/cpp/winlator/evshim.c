@@ -1,18 +1,14 @@
-/* NOTE: This class is compiled but unused here. Though it can be used for arm64ec based containers, it is now included in the imagefs.txz */
-/* You can choose to preload this from the native lib dir in the apk, via BionicProgramLauncherComponent. But if you do, the architecture */
-/* may not work with x86_64 Wine based containers without additional patches to link related binaries to the imageFs libSDL2 and it's symlinks */
-/* ─────────── evshim.c (Multi-Controller & Dynamic SDL) ─────────── */
-
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <limits.h>
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <pthread.h>
 #include <unistd.h>
-#include <SDL2/SDL.h>
+#include <SDL.h>
 #include <stdarg.h>
 
 static int g_debug_enabled = 0;
@@ -146,6 +142,9 @@ static void initialize_all_pads(void)
     const char *dbg = getenv("EVSHIM_DEBUG");
     g_debug_enabled = dbg && strchr("1yY", *dbg);
 
+    const char *pad_dir = getenv("EVSHIM_GAMEPAD_DIR");
+    if (!pad_dir || !*pad_dir) return;
+
     LOGI("EVSHIM initializing…\n");
 
     handle = dlopen("libSDL2-2.0.so.0", RTLD_LAZY | RTLD_GLOBAL);
@@ -169,10 +168,10 @@ static void initialize_all_pads(void)
     /* per-player setup */
     for (int i = 0; i < players; ++i) {
 
-        char path[256];
-        snprintf(path, sizeof path,
-                 "/data/data/com.winlator.cmod/files/imagefs/tmp/gamepad%s.mem",
-                 (i == 0) ? "" : (char[2]){'0' + i, '\0'});
+        char path[PATH_MAX];
+        int n = snprintf(path, sizeof path, "%s/gamepad%s.mem", pad_dir,
+                         i == 0 ? "" : (char[2]){'0' + i, 0});
+        if (n < 0 || (size_t)n >= sizeof path) continue;
 
         /* open once – store for reader + writer */
         read_fd  [i] = open(path, O_RDONLY);

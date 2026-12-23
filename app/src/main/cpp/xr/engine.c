@@ -38,10 +38,10 @@ static bool XrEngineHasExtension(const XrExtensionProperties* available, uint32_
 void XrEngineInit(struct XrEngine* engine, void* system, const char* name, int version) {
     if (engine->Initialized)
         return;
-    memset(engine, 0, sizeof(engine));
+    // The caller has initialized the headset-specific flags.
 
 #ifdef ANDROID
-    PFN_xrInitializeLoaderKHR xrInitializeLoaderKHR;
+    PFN_xrInitializeLoaderKHR xrInitializeLoaderKHR = NULL;
     xrGetInstanceProcAddr(XR_NULL_HANDLE, "xrInitializeLoaderKHR",
                           (PFN_xrVoidFunction *) &xrInitializeLoaderKHR);
     if (xrInitializeLoaderKHR != NULL) {
@@ -61,28 +61,12 @@ void XrEngineInit(struct XrEngine* engine, void* system, const char* name, int v
 #ifdef XR_USE_GRAPHICS_API_OPENGL_ES
     extensions[count++] = XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME;
 #endif
-    extensions[count++] = XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME;
-#ifdef ANDROID
-    if (engine->PlatformFlag[PLATFORM_EXTENSION_INSTANCE]) {
-        extensions[count++] = XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME;
-    }
-    if (engine->PlatformFlag[PLATFORM_EXTENSION_PASSTHROUGH]) {
-        extensions[count++] = XR_FB_PASSTHROUGH_EXTENSION_NAME;
-    }
-    if (engine->PlatformFlag[PLATFORM_EXTENSION_PERFORMANCE]) {
-        extensions[count++] = XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME;
-        extensions[count++] = XR_KHR_ANDROID_THREAD_SETTINGS_EXTENSION_NAME;
-    }
-    if (engine->PlatformFlag[PLATFORM_EXTENSION_REFRESHRATE]) {
-        extensions[count++] = XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME;
-    }
-    if (engine->PlatformFlag[PLATFORM_CONTROLLER_PICO]) {
-        extensions[count++] = XR_BD_CONTROLLER_INTERACTION_EXTENSION_NAME;
-    }
-#endif
-
-    // Enable optional extensions the runtime advertises: compositor layer settings
-    // (sharpening) and equirect2 (the 360 environment layer).
+    // A generic Android headset may not expose the Meta or Pico extensions.
+    // Only request advertised features and guard their later use with the same flags.
+    bool android_instance = engine->PlatformFlag[PLATFORM_EXTENSION_INSTANCE];
+    bool refresh_rate = engine->PlatformFlag[PLATFORM_EXTENSION_REFRESHRATE];
+    engine->PlatformFlag[PLATFORM_EXTENSION_INSTANCE] = false;
+    engine->PlatformFlag[PLATFORM_EXTENSION_REFRESHRATE] = false;
     uint32_t available_count = 0;
     if ((xrEnumerateInstanceExtensionProperties(NULL, 0, &available_count, NULL) == XR_SUCCESS) && (available_count > 0)) {
         XrExtensionProperties* available = calloc(available_count, sizeof(XrExtensionProperties));
@@ -91,6 +75,33 @@ void XrEngineInit(struct XrEngine* engine, void* system, const char* name, int v
                 available[i].type = XR_TYPE_EXTENSION_PROPERTIES;
             }
             if (xrEnumerateInstanceExtensionProperties(NULL, available_count, &available_count, available) == XR_SUCCESS) {
+                if (XrEngineHasExtension(available, available_count, XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME)) {
+                    engine->PlatformFlag[PLATFORM_EXTENSION_CYLINDER] = true;
+                    extensions[count++] = XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME;
+                }
+#ifdef ANDROID
+                engine->PlatformFlag[PLATFORM_EXTENSION_INSTANCE] = android_instance &&
+                        XrEngineHasExtension(available, available_count, XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME);
+                if (engine->PlatformFlag[PLATFORM_EXTENSION_INSTANCE])
+                    extensions[count++] = XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME;
+                if (XrEngineHasExtension(available, available_count, XR_FB_PASSTHROUGH_EXTENSION_NAME)) {
+                    engine->PlatformFlag[PLATFORM_EXTENSION_PASSTHROUGH] = true;
+                    extensions[count++] = XR_FB_PASSTHROUGH_EXTENSION_NAME;
+                }
+                if (XrEngineHasExtension(available, available_count, XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME) &&
+                        XrEngineHasExtension(available, available_count, XR_KHR_ANDROID_THREAD_SETTINGS_EXTENSION_NAME)) {
+                    engine->PlatformFlag[PLATFORM_EXTENSION_PERFORMANCE] = true;
+                    extensions[count++] = XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME;
+                    extensions[count++] = XR_KHR_ANDROID_THREAD_SETTINGS_EXTENSION_NAME;
+                }
+                engine->PlatformFlag[PLATFORM_EXTENSION_REFRESHRATE] = refresh_rate &&
+                        XrEngineHasExtension(available, available_count, XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
+                if (engine->PlatformFlag[PLATFORM_EXTENSION_REFRESHRATE])
+                    extensions[count++] = XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME;
+                if (engine->PlatformFlag[PLATFORM_CONTROLLER_PICO] &&
+                        XrEngineHasExtension(available, available_count, XR_BD_CONTROLLER_INTERACTION_EXTENSION_NAME))
+                    extensions[count++] = XR_BD_CONTROLLER_INTERACTION_EXTENSION_NAME;
+#endif
                 if (XrEngineHasExtension(available, available_count, XR_FB_COMPOSITION_LAYER_SETTINGS_EXTENSION_NAME)) {
                     engine->PlatformFlag[PLATFORM_EXTENSION_LAYER_SETTINGS] = true;
                     extensions[count++] = XR_FB_COMPOSITION_LAYER_SETTINGS_EXTENSION_NAME;

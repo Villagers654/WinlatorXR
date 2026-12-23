@@ -10,13 +10,6 @@ import com.winlator.cmod.xconnector.UnixSocketConfig;
 import com.winlator.cmod.xenvironment.EnvironmentComponent;
 
 import java.io.File;
-import java.io.IOException;
-import java.io.InputStream;
-import java.net.URL;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.Paths;
-import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 
 public class PulseAudioComponent extends EnvironmentComponent {
@@ -46,28 +39,6 @@ public class PulseAudioComponent extends EnvironmentComponent {
         }
     }
     
-    private void copyFromLibraryDir(File dst) {
-        String[] libs = new String[] {
-            "libltdl.so", "libpulseaudio.so", "libpulse.so", "libpulsecommon-13.0.so", "libpulsecore-13.0.so", "libsndfile.so"
-        };
-        for (int i = 0; i < libs.length; i++) {
-            String path = "lib/" + "arm64-v8a" + "/" + libs[i];
-            ClassLoader loader = PulseAudioComponent.class.getClassLoader();
-            URL res = loader != null ? loader.getResource(path) : null;
-            Path dstDir = Paths.get(dst.getAbsolutePath() + "/" + libs[i]);
-            try {
-                InputStream is = res != null ? res.openStream() : null;
-                if (is != null) {
-                    Files.copy(is, dstDir, StandardCopyOption.REPLACE_EXISTING);
-                    FileUtils.chmod(dstDir.toFile(), 0771);
-                }    
-            }
-            catch (IOException e) {
-                throw new RuntimeException(e);
-            }
-        }
-    }
-
     private int execPulseAudio() {
         Context context = environment.getContext();
         File workingDir = new File(context.getFilesDir(), "/pulseaudio");
@@ -87,14 +58,13 @@ public class PulseAudioComponent extends EnvironmentComponent {
         File modulesDir = new File(workingDir, "modules/"+archName);
         String systemLibPath = archName.equals("arm64") ? "/system/lib64" : "system/lib";
 
+        String nativeDir = context.getApplicationInfo().nativeLibraryDir;
         ArrayList<String> envVars = new ArrayList<>();
-        envVars.add("LD_LIBRARY_PATH="+systemLibPath+":"+modulesDir+":"+workingDir.getAbsolutePath());
+        envVars.add("LD_LIBRARY_PATH="+systemLibPath+":"+modulesDir+":"+nativeDir);
         envVars.add("HOME="+workingDir);
         envVars.add("TMPDIR="+environment.getTmpDir());
         
-        copyFromLibraryDir(workingDir);
-
-        String command = workingDir.getAbsolutePath() + "/libpulseaudio.so";
+        String command = nativeDir + "/libpulseaudio.so";
         command += " --system=false";
         command += " --disable-shm=true";
         command += " --fail=false";

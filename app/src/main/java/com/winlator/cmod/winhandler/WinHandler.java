@@ -169,8 +169,8 @@ public class WinHandler {
             localhost = InetAddress.getLocalHost();
 
             // P1
-            String p1Path = "/data/data/com.winlator.cmod/files/imagefs/tmp/gamepad.mem";
-            File p1 = new File(p1Path);
+            File padDir = new File(activity.getFilesDir(), "imagefs/tmp");
+            File p1 = new File(padDir, "gamepad.mem");
             p1.getParentFile().mkdirs();
             try (RandomAccessFile raf = new RandomAccessFile(p1, "rw")) {
                 raf.setLength(64);
@@ -181,8 +181,7 @@ public class WinHandler {
 
             // P2..P4
             for (int i = 0; i < extraGamepadBuffers.length; i++) {
-                String path = "/data/data/com.winlator.cmod/files/imagefs/tmp/gamepad" + (i + 1) + ".mem";
-                File f = new File(path);
+                File f = new File(padDir, "gamepad" + (i + 1) + ".mem");
                 try (RandomAccessFile raf = new RandomAccessFile(f, "rw")) {
                     raf.setLength(64);
                     extraGamepadBuffers[i] = raf.getChannel().map(FileChannel.MapMode.READ_WRITE, 0, 64);

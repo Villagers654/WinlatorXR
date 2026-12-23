@@ -297,22 +297,15 @@ public final class PcvrRuntime {
         if (oxrwxr != null) bundled += " " + ContentsManager.getEntryName(oxrwxr);
         if (openComposite != null) bundled += " " + ContentsManager.getEntryName(openComposite);
 
-        if (!version.isFile() || !bundled.equals(FileUtils.readString(version).trim())) {
+        if (!version.isFile() || !bundled.equals(FileUtils.readString(version).trim()) ||
+                !new File(oxrwxrDir, "openxr_wxr.dll").isFile() || !new File(oxrwxrDir, "openxr_wxr32.dll").isFile() ||
+                !new File(runtimeBin, "vrclient.dll").isFile() || !new File(runtimeBin, "vrclient_x64.dll").isFile()) {
             oxrwxrDir.mkdirs();
             runtimeBin.mkdirs();
-            // A WCP that ships openxr_wxr32.dll replaces the bundled one
-            FileUtils.copy(context, ASSET_DIR + "/oxrwxr/openxr_wxr32.dll", new File(oxrwxrDir, "openxr_wxr32.dll"));
-            if (oxrwxr != null) {
-                copyContent(context, oxrwxr, oxrwxrDir);
-            } else {
-                FileUtils.copy(context, ASSET_DIR + "/oxrwxr/openxr_wxr.dll", new File(oxrwxrDir, "openxr_wxr.dll"));
-            }
-            if (openComposite != null) {
-                copyContent(context, openComposite, runtimeBin);
-            } else {
-                FileUtils.copy(context, ASSET_DIR + "/opencomposite/vrclient_x64.dll", new File(runtimeBin, "vrclient_x64.dll"));
-                FileUtils.copy(context, ASSET_DIR + "/opencomposite/vrclient.dll", new File(runtimeBin, "vrclient.dll"));
-            }
+            if (oxrwxr == null || openComposite == null)
+                throw new IllegalStateException("Missing bundled PC VR profiles");
+            copyContent(context, oxrwxr, oxrwxrDir);
+            copyContent(context, openComposite, runtimeBin);
             FileUtils.writeString(version, bundled + "\n");
         }
 
