@@ -47,8 +47,6 @@ enum XrButton
 
 struct XrInput {
 
-    bool Initialized;
-
     // OpenXR controller mapping
     XrActionSet ActionSet;
     XrPath LeftHandPath;

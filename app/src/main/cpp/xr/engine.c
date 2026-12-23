@@ -100,9 +100,16 @@ XrResult XrEngineInit(struct XrEngine* engine, void* system, const char* name, i
                         XrEngineHasExtension(available, available_count, XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
                 if (engine->PlatformFlag[PLATFORM_EXTENSION_REFRESHRATE])
                     extensions[count++] = XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME;
-                if (engine->PlatformFlag[PLATFORM_CONTROLLER_PICO] &&
-                        XrEngineHasExtension(available, available_count, XR_BD_CONTROLLER_INTERACTION_EXTENSION_NAME))
+                if (XrEngineHasExtension(available, available_count, XR_BD_CONTROLLER_INTERACTION_EXTENSION_NAME)) {
+                    engine->PlatformFlag[PLATFORM_EXTENSION_PICO_CONTROLLERS] = true;
                     extensions[count++] = XR_BD_CONTROLLER_INTERACTION_EXTENSION_NAME;
+                }
+                // The bundled OpenXR headers predate the Ultra profile. It only adds paths.
+                const char *ultra = "XR_BD_ultra_controller_interaction";
+                if (XrEngineHasExtension(available, available_count, ultra)) {
+                    engine->PlatformFlag[PLATFORM_EXTENSION_PICO_ULTRA] = true;
+                    extensions[count++] = ultra;
+                }
 #endif
                 if (XrEngineHasExtension(available, available_count, XR_FB_COMPOSITION_LAYER_SETTINGS_EXTENSION_NAME)) {
                     engine->PlatformFlag[PLATFORM_EXTENSION_LAYER_SETTINGS] = true;

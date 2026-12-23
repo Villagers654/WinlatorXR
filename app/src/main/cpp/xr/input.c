@@ -23,11 +23,21 @@
 #include <sys/time.h>
 #include <string.h>
 
+static bool suggest_profile(XrInstance instance, const char* profile,
+                            const XrActionSuggestedBinding* bindings, uint32_t count)
+{
+    XrInteractionProfileSuggestedBinding info = {XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
+    if (XR_FAILED(xrStringToPath(instance, profile, &info.interactionProfile))) return false;
+    info.suggestedBindings = bindings;
+    info.countSuggestedBindings = count;
+    return XR_SUCCEEDED(xrSuggestInteractionProfileBindings(instance, &info));
+}
+
 void XrInputInit(struct XrEngine* engine, struct XrInput* input)
 {
-    if (input->Initialized)
-        return;
-    memset(input, 0, sizeof(input));
+    // Actions and spaces belong to one OpenXR instance. The caller runs
+    // this once per session, including after a restart in the same process.
+    memset(input, 0, sizeof(*input));
 
     // Actions
     input->ActionSet = XrInputCreateActionSet(engine->Instance, "running_action_set", "Actionset");
@@ -56,69 +66,71 @@ void XrInputInit(struct XrEngine* engine, struct XrInput* input)
     input->HandGripLeft = XrInputCreateAction(input->ActionSet, XR_ACTION_TYPE_POSE_INPUT, "hand_grip_left", NULL,1, &input->LeftHandPath);
     input->HandGripRight = XrInputCreateAction(input->ActionSet, XR_ACTION_TYPE_POSE_INPUT, "hand_grip_right", NULL,1, &input->RightHandPath);
 
-    XrPath interactionProfilePath = XR_NULL_PATH;
-    if (engine->PlatformFlag[PLATFORM_CONTROLLER_QUEST])
-    {
-        OXR(xrStringToPath(engine->Instance, "/interaction_profiles/oculus/touch_controller",&interactionProfilePath));
-    }
-    else if (engine->PlatformFlag[PLATFORM_CONTROLLER_PICO])
-    {
-        OXR(xrStringToPath(engine->Instance, "/interaction_profiles/pico/neo3_controller",&interactionProfilePath));
-    }
-
-    // Map bindings
+    // Touch and the standard PICO profiles share the same controls except
+    // for thumbrests. The older PICO firmware used Back in place of Menu.
     XrInstance instance = engine->Instance;
-    XrActionSuggestedBinding bindings[32];  // large enough for all profiles
+    XrActionSuggestedBinding bindings[32];
     int curr = 0;
+    bindings[curr++] = XrInputGetBinding(instance, input->HandPoseLeft, "/user/hand/left/input/aim/pose");
+    bindings[curr++] = XrInputGetBinding(instance, input->HandPoseRight, "/user/hand/right/input/aim/pose");
+    bindings[curr++] = XrInputGetBinding(instance, input->HandGripLeft, "/user/hand/left/input/grip/pose");
+    bindings[curr++] = XrInputGetBinding(instance, input->HandGripRight, "/user/hand/right/input/grip/pose");
+    int menu = curr;
+    bindings[curr++] = XrInputGetBinding(instance, input->ButtonMenu, "/user/hand/left/input/menu/click");
+    int posesAndMenu = curr;
 
-    if (engine->PlatformFlag[PLATFORM_CONTROLLER_QUEST])
-    {
-        bindings[curr++] = XrInputGetBinding(instance, input->IndexLeft, "/user/hand/left/input/trigger/value");
-        bindings[curr++] = XrInputGetBinding(instance, input->IndexRight, "/user/hand/right/input/trigger/value");
-        bindings[curr++] = XrInputGetBinding(instance, input->ButtonMenu, "/user/hand/left/input/menu/click");
-    }
-    else if (engine->PlatformFlag[PLATFORM_CONTROLLER_PICO])
-    {
-        bindings[curr++] = XrInputGetBinding(instance, input->IndexLeft, "/user/hand/left/input/trigger/value");
-        bindings[curr++] = XrInputGetBinding(instance, input->IndexRight, "/user/hand/right/input/trigger/value");
-        bindings[curr++] = XrInputGetBinding(instance, input->ButtonMenu, "/user/hand/left/input/back/click");
-        //bindings[curr++] = XrInputGetBinding(instance, input->ButtonMenu, "/user/hand/right/input/back/click");
-    }
+    bindings[curr++] = XrInputGetBinding(instance, input->IndexLeft, "/user/hand/left/input/trigger/value");
+    bindings[curr++] = XrInputGetBinding(instance, input->IndexRight, "/user/hand/right/input/trigger/value");
+    bindings[curr++] = XrInputGetBinding(instance, input->JoystickLeft, "/user/hand/left/input/thumbstick");
+    bindings[curr++] = XrInputGetBinding(instance, input->JoystickRight, "/user/hand/right/input/thumbstick");
+    bindings[curr++] = XrInputGetBinding(instance, input->ThumbLeft, "/user/hand/left/input/thumbstick/click");
+    bindings[curr++] = XrInputGetBinding(instance, input->ThumbRight, "/user/hand/right/input/thumbstick/click");
+    int g3Count = curr;
+
     bindings[curr++] = XrInputGetBinding(instance, input->ButtonX, "/user/hand/left/input/x/click");
     bindings[curr++] = XrInputGetBinding(instance, input->ButtonY, "/user/hand/left/input/y/click");
     bindings[curr++] = XrInputGetBinding(instance, input->ButtonA, "/user/hand/right/input/a/click");
     bindings[curr++] = XrInputGetBinding(instance, input->ButtonB, "/user/hand/right/input/b/click");
     bindings[curr++] = XrInputGetBinding(instance, input->GripLeft, "/user/hand/left/input/squeeze/value");
     bindings[curr++] = XrInputGetBinding(instance, input->GripRight, "/user/hand/right/input/squeeze/value");
-
-    bindings[curr++] = XrInputGetBinding(instance, input->JoystickLeft, "/user/hand/left/input/thumbstick");
-    bindings[curr++] = XrInputGetBinding(instance, input->JoystickRight, "/user/hand/right/input/thumbstick");
-    bindings[curr++] = XrInputGetBinding(instance, input->ThumbLeft, "/user/hand/left/input/thumbstick/click");
-    bindings[curr++] = XrInputGetBinding(instance, input->ThumbRight, "/user/hand/right/input/thumbstick/click");
     bindings[curr++] = XrInputGetBinding(instance, input->VibrateLeftFeedback, "/user/hand/left/output/haptic");
     bindings[curr++] = XrInputGetBinding(instance, input->VibrateRightFeedback, "/user/hand/right/output/haptic");
-    bindings[curr++] = XrInputGetBinding(instance, input->HandPoseLeft, "/user/hand/left/input/aim/pose");
-    bindings[curr++] = XrInputGetBinding(instance, input->HandPoseRight, "/user/hand/right/input/aim/pose");
-    bindings[curr++] = XrInputGetBinding(instance, input->HandGripLeft, "/user/hand/left/input/grip/pose");
-    bindings[curr++] = XrInputGetBinding(instance, input->HandGripRight, "/user/hand/right/input/grip/pose");
 
-    // The thumbrest goes last so it can be dropped: a runtime that does not have the path on
-    // this profile rejects the whole set, and that would take every other input with it.
-    int withoutThumbrest = curr;
-    bindings[curr++] = XrInputGetBinding(instance, input->ThumbrestLeft, "/user/hand/left/input/thumbrest/touch");
-    bindings[curr++] = XrInputGetBinding(instance, input->ThumbrestRight, "/user/hand/right/input/thumbrest/touch");
-
-    XrInteractionProfileSuggestedBinding suggested_bindings = {};
-    suggested_bindings.type = XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING;
-    suggested_bindings.next = NULL;
-    suggested_bindings.interactionProfile = interactionProfilePath;
-    suggested_bindings.suggestedBindings = bindings;
-    suggested_bindings.countSuggestedBindings = curr;
-    if (XR_FAILED(xrSuggestInteractionProfileBindings(engine->Instance, &suggested_bindings)))
+    bool pico = false;
+    if (engine->PlatformFlag[PLATFORM_EXTENSION_PICO_CONTROLLERS])
     {
-        ALOGV("thumbrest not available on this profile, binding without it");
-        suggested_bindings.countSuggestedBindings = withoutThumbrest;
-        OXR(xrSuggestInteractionProfileBindings(engine->Instance, &suggested_bindings));
+        pico |= suggest_profile(instance, "/interaction_profiles/bytedance/pico_neo3_controller", bindings, curr);
+        pico |= suggest_profile(instance, "/interaction_profiles/bytedance/pico4_controller", bindings, curr);
+        // G3 only exposes poses, Menu, triggers and thumbsticks.
+        pico |= suggest_profile(instance, "/interaction_profiles/bytedance/pico_g3_controller", bindings, g3Count);
+    }
+    if (engine->PlatformFlag[PLATFORM_EXTENSION_PICO_ULTRA])
+        pico |= suggest_profile(instance, "/interaction_profiles/bytedance/pico_ultra_controller_bd", bindings, curr);
+    if (!pico && engine->PlatformFlag[PLATFORM_CONTROLLER_PICO])
+    {
+        XrActionSuggestedBinding standard = bindings[menu];
+        bindings[menu] = XrInputGetBinding(instance, input->ButtonMenu, "/user/hand/left/input/back/click");
+        pico = suggest_profile(instance, "/interaction_profiles/pico/neo3_controller", bindings, curr);
+        bindings[menu] = standard;
+    }
+    if (!pico || !engine->PlatformFlag[PLATFORM_CONTROLLER_PICO])
+    {
+        const char* touch = "/interaction_profiles/oculus/touch_controller";
+        // A runtime without thumbrest support rejects the entire set.
+        bindings[curr] = XrInputGetBinding(instance, input->ThumbrestLeft, "/user/hand/left/input/thumbrest/touch");
+        bindings[curr + 1] = XrInputGetBinding(instance, input->ThumbrestRight, "/user/hand/right/input/thumbrest/touch");
+        if (!suggest_profile(instance, touch, bindings, curr + 2) &&
+            !suggest_profile(instance, touch, bindings, curr) && !pico)
+        {
+            // Fall back to the core profile on a headset without Touch emulation.
+            curr = posesAndMenu;
+            bindings[curr++] = XrInputGetBinding(instance, input->IndexLeft, "/user/hand/left/input/select/click");
+            bindings[curr++] = XrInputGetBinding(instance, input->IndexRight, "/user/hand/right/input/select/click");
+            bindings[curr++] = XrInputGetBinding(instance, input->VibrateLeftFeedback, "/user/hand/left/output/haptic");
+            bindings[curr++] = XrInputGetBinding(instance, input->VibrateRightFeedback, "/user/hand/right/output/haptic");
+            if (!suggest_profile(instance, "/interaction_profiles/khr/simple_controller", bindings, curr))
+                ALOGE("No supported controller profile accepted the bindings");
+        }
     }
 
     // Attach actions
@@ -191,7 +203,6 @@ void XrInputInit(struct XrEngine* engine, struct XrInput* input)
             }
         }
     }
-    input->Initialized = true;
 }
 
 uint32_t XrInputGetButtonState(struct XrInput* input, int controller)
@@ -443,7 +454,7 @@ XrActionStateVector2f XrInputGetActionStateVector2(XrSession session, XrAction a
 
 XrActionSuggestedBinding XrInputGetBinding(XrInstance instance, XrAction action, const char* name)
 {
-    XrPath bindingPath;
+    XrPath bindingPath = XR_NULL_PATH;
     OXR(xrStringToPath(instance, name, &bindingPath));
 
     XrActionSuggestedBinding output;

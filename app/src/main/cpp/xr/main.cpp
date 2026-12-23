@@ -230,7 +230,6 @@ Java_com_winlator_xr_XrActivity_init(JNIEnv *env, jobject obj, jint width, jint 
     const bool pico = !strcasecmp(gManufacturer, "PICO");
     const bool quest = !strcasecmp(gManufacturer, "META") || !strcasecmp(gManufacturer, "OCULUS");
     xr_module_engine.PlatformFlag[PLATFORM_CONTROLLER_PICO] = pico;
-    xr_module_engine.PlatformFlag[PLATFORM_CONTROLLER_QUEST] = !pico;
     xr_module_engine.PlatformFlag[PLATFORM_EXTENSION_INSTANCE] = !quest;
     xr_module_engine.PlatformFlag[PLATFORM_EXTENSION_REFRESHRATE] = strcasecmp(gManufacturer, "PLAY FOR DREAM") != 0;
     xr_module_renderer.ConfigInt[CONFIG_LEVEL_CPU] = cpu;
