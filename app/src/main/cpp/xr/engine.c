@@ -66,8 +66,9 @@ XrResult XrEngineInit(struct XrEngine* engine, void* system, const char* name, i
     // Only request advertised features and guard their later use with the same flags.
     bool android_instance = engine->PlatformFlag[PLATFORM_EXTENSION_INSTANCE];
     bool refresh_rate = engine->PlatformFlag[PLATFORM_EXTENSION_REFRESHRATE];
-    engine->PlatformFlag[PLATFORM_EXTENSION_INSTANCE] = false;
-    engine->PlatformFlag[PLATFORM_EXTENSION_REFRESHRATE] = false;
+    // A new instance can advertise a different set after a restart.
+    for (int i = PLATFORM_EXTENSION_INSTANCE; i < PLATFORM_MAX; ++i)
+        engine->PlatformFlag[i] = false;
     uint32_t available_count = 0;
     if ((xrEnumerateInstanceExtensionProperties(NULL, 0, &available_count, NULL) == XR_SUCCESS) && (available_count > 0)) {
         XrExtensionProperties* available = calloc(available_count, sizeof(XrExtensionProperties));

@@ -32,20 +32,78 @@
 #include <GLES3/gl3.h>
 #endif
 
-#define DECL_PFN(pfn) PFN_##pfn pfn = NULL
-#define INIT_PFN(pfn) OXR(xrGetInstanceProcAddr(engine->Instance, #pfn, (PFN_xrVoidFunction*)(&pfn)))
+// Optional entry points are scoped to the current instance. A missing
+// procedure must not prevent the headset from running an ordinary VR session.
+#define LOAD_XR_PROC(fn) (XR_SUCCEEDED(xrGetInstanceProcAddr(engine->Instance, #fn, (PFN_xrVoidFunction*)&fn)) && fn != NULL)
 
-DECL_PFN(xrCreatePassthroughFB);
-DECL_PFN(xrDestroyPassthroughFB);
-DECL_PFN(xrPassthroughStartFB);
-DECL_PFN(xrPassthroughPauseFB);
-DECL_PFN(xrCreatePassthroughLayerFB);
-DECL_PFN(xrDestroyPassthroughLayerFB);
-DECL_PFN(xrPassthroughLayerPauseFB);
-DECL_PFN(xrPassthroughLayerResumeFB);
+static PFN_xrDestroyPassthroughFB xrDestroyPassthroughFB;
+static PFN_xrDestroyPassthroughLayerFB xrDestroyPassthroughLayerFB;
+static PFN_xrPassthroughLayerPauseFB xrPassthroughLayerPauseFB;
+static PFN_xrPassthroughLayerResumeFB xrPassthroughLayerResumeFB;
 
-PFN_xrGetDisplayRefreshRateFB pfnGetDisplayRefreshRate = NULL;
-PFN_xrRequestDisplayRefreshRateFB pfnRequestDisplayRefreshRate = NULL;
+static void destroy_passthrough(struct XrRenderer* renderer)
+{
+    if (renderer->PassthroughLayer != XR_NULL_HANDLE)
+    {
+        OXR(xrDestroyPassthroughLayerFB(renderer->PassthroughLayer));
+        renderer->PassthroughLayer = XR_NULL_HANDLE;
+    }
+    if (renderer->Passthrough != XR_NULL_HANDLE)
+    {
+        OXR(xrDestroyPassthroughFB(renderer->Passthrough));
+        renderer->Passthrough = XR_NULL_HANDLE;
+    }
+    renderer->PassthroughRunning = false;
+}
+
+static XrResult create_passthrough(struct XrEngine* engine, struct XrRenderer* renderer)
+{
+    PFN_xrCreatePassthroughFB xrCreatePassthroughFB = NULL;
+    PFN_xrCreatePassthroughLayerFB xrCreatePassthroughLayerFB = NULL;
+    if (!LOAD_XR_PROC(xrCreatePassthroughFB) || !LOAD_XR_PROC(xrDestroyPassthroughFB) ||
+        !LOAD_XR_PROC(xrCreatePassthroughLayerFB) || !LOAD_XR_PROC(xrDestroyPassthroughLayerFB) ||
+        !LOAD_XR_PROC(xrPassthroughLayerResumeFB) || !LOAD_XR_PROC(xrPassthroughLayerPauseFB))
+        return XR_ERROR_FUNCTION_UNSUPPORTED;
+
+    XrPassthroughCreateInfoFB info = {XR_TYPE_PASSTHROUGH_CREATE_INFO_FB};
+    info.flags = XR_PASSTHROUGH_IS_RUNNING_AT_CREATION_BIT_FB;
+    XrPassthroughFB passthrough;
+    XrResult result = xrCreatePassthroughFB(engine->Session, &info, &passthrough);
+    if (XR_FAILED(result)) return result;
+    renderer->Passthrough = passthrough;
+
+    XrPassthroughLayerCreateInfoFB layer_info = {XR_TYPE_PASSTHROUGH_LAYER_CREATE_INFO_FB};
+    layer_info.passthrough = passthrough;
+    layer_info.purpose = XR_PASSTHROUGH_LAYER_PURPOSE_RECONSTRUCTION_FB;
+    layer_info.flags = XR_PASSTHROUGH_IS_RUNNING_AT_CREATION_BIT_FB;
+    XrPassthroughLayerFB layer;
+    result = xrCreatePassthroughLayerFB(engine->Session, &layer_info, &layer);
+    if (XR_SUCCEEDED(result)) renderer->PassthroughLayer = layer;
+    return result;
+}
+
+static void update_passthrough(struct XrEngine* engine, struct XrRenderer* renderer)
+{
+    bool requested = renderer->ConfigInt[CONFIG_PASSTHROUGH] != 0;
+    if (!engine->PlatformFlag[PLATFORM_EXTENSION_PASSTHROUGH] || renderer->PassthroughFailed ||
+        renderer->PassthroughRunning == requested) return;
+
+    XrResult result;
+    if (renderer->PassthroughLayer == XR_NULL_HANDLE)
+        result = create_passthrough(engine, renderer);
+    else if (requested)
+        result = xrPassthroughLayerResumeFB(renderer->PassthroughLayer);
+    else
+        result = xrPassthroughLayerPauseFB(renderer->PassthroughLayer);
+    if (XR_FAILED(result))
+    {
+        ALOGE("Passthrough unavailable for this session: %d", (int)result);
+        destroy_passthrough(renderer);
+        renderer->PassthroughFailed = true;
+        return;
+    }
+    renderer->PassthroughRunning = requested;
+}
 
 void XrRendererInit(struct XrEngine* engine, struct XrRenderer* renderer)
 {
@@ -53,28 +111,16 @@ void XrRendererInit(struct XrEngine* engine, struct XrRenderer* renderer)
     {
         XrRendererDestroy(engine, renderer);
     }
-    memset(renderer, 0, sizeof(renderer));
+    // Keep the settings supplied before initialization. Clear all session
+    // handles and frame state, including on a second session in this process.
+    float config_float[CONFIG_FLOAT_MAX];
+    int config_int[CONFIG_INT_MAX];
+    memcpy(config_float, renderer->ConfigFloat, sizeof(config_float));
+    memcpy(config_int, renderer->ConfigInt, sizeof(config_int));
+    memset(renderer, 0, sizeof(*renderer));
+    memcpy(renderer->ConfigFloat, config_float, sizeof(config_float));
+    memcpy(renderer->ConfigInt, config_int, sizeof(config_int));
     renderer->RecenterPending = true;
-    // The memset above only covers a pointer, so state that must start clean is set here.
-    renderer->ExitRequested = false;
-    renderer->EnvironmentCreated = false;
-    renderer->EnvironmentReady = false;
-    renderer->EdgeGlowRendered = false;
-    renderer->OverlayCreated = false;
-    renderer->OverlayFailed = false;
-    renderer->OverlayRendered = false;
-
-    if (engine->PlatformFlag[PLATFORM_EXTENSION_PASSTHROUGH])
-    {
-        INIT_PFN(xrCreatePassthroughFB);
-        INIT_PFN(xrDestroyPassthroughFB);
-        INIT_PFN(xrPassthroughStartFB);
-        INIT_PFN(xrPassthroughPauseFB);
-        INIT_PFN(xrCreatePassthroughLayerFB);
-        INIT_PFN(xrDestroyPassthroughLayerFB);
-        INIT_PFN(xrPassthroughLayerPauseFB);
-        INIT_PFN(xrPassthroughLayerResumeFB);
-    }
 
     uint32_t num_spaces = 0;
     OXR(xrEnumerateReferenceSpaces(engine->Session, 0, &num_spaces, NULL));
@@ -111,22 +157,6 @@ void XrRendererInit(struct XrEngine* engine, struct XrRenderer* renderer)
         XrFramebufferCreate(&renderer->Framebuffer[i], engine->Session, width, height);
     }
 
-    if (engine->PlatformFlag[PLATFORM_EXTENSION_PASSTHROUGH])
-    {
-        XrPassthroughCreateInfoFB ptci = {XR_TYPE_PASSTHROUGH_CREATE_INFO_FB};
-        XrResult result;
-        OXR(result = xrCreatePassthroughFB(engine->Session, &ptci, &renderer->Passthrough));
-
-        if (XR_SUCCEEDED(result))
-        {
-            XrPassthroughLayerCreateInfoFB plci = {XR_TYPE_PASSTHROUGH_LAYER_CREATE_INFO_FB};
-            plci.passthrough = renderer->Passthrough;
-            plci.purpose = XR_PASSTHROUGH_LAYER_PURPOSE_RECONSTRUCTION_FB;
-            OXR(xrCreatePassthroughLayerFB(engine->Session, &plci, &renderer->PassthroughLayer));
-        }
-
-        OXR(xrPassthroughStartFB(renderer->Passthrough));
-    }
     for (int i = 0; i < XrMaxNumEyes; i++) {
         renderer->InvertedViewPose[i][XrMaxFrameSync].orientation.x = 0;
         renderer->InvertedViewPose[i][XrMaxFrameSync].orientation.y = 0;
@@ -137,23 +167,13 @@ void XrRendererInit(struct XrEngine* engine, struct XrRenderer* renderer)
         renderer->InvertedViewPose[i][XrMaxFrameSync].position.z = 0;
     }
     XrEdgeGlowCreate(&renderer->EdgeGlow, engine->Session);
-    renderer->PassthroughRunning = false;
     renderer->Initialized = true;
     renderer->FrameSync = 0;
 }
 
 void XrRendererDestroy(struct XrEngine* engine, struct XrRenderer* renderer)
 {
-    if (engine->PlatformFlag[PLATFORM_EXTENSION_PASSTHROUGH])
-    {
-        if (renderer->PassthroughRunning)
-        {
-            OXR(xrPassthroughLayerPauseFB(renderer->PassthroughLayer));
-        }
-        OXR(xrPassthroughPauseFB(renderer->Passthrough));
-        OXR(xrDestroyPassthroughFB(renderer->Passthrough));
-        renderer->Passthrough = XR_NULL_HANDLE;
-    }
+    destroy_passthrough(renderer);
 
     for (int i = 0; i < XrMaxNumEyes; i++)
     {
@@ -182,20 +202,7 @@ bool XrRendererInitFrame(struct XrEngine* engine, struct XrRenderer* renderer)
         return false;
     }
 
-    // Update passthrough
-    if (renderer->PassthroughRunning != renderer->ConfigInt[CONFIG_PASSTHROUGH])
-    {
-        if (renderer->ConfigInt[CONFIG_PASSTHROUGH])
-        {
-            OXR(xrPassthroughLayerResumeFB(renderer->PassthroughLayer));
-        }
-        else
-        {
-            OXR(xrPassthroughLayerPauseFB(renderer->PassthroughLayer));
-        }
-        renderer->PassthroughRunning = renderer->ConfigInt[CONFIG_PASSTHROUGH];
-    }
-
+    update_passthrough(engine, renderer);
     XrEngineWaitForFrame(engine);
 
     XrViewLocateInfo projection_info = {};
@@ -359,16 +366,14 @@ void XrRendererFinishFrame(struct XrEngine* engine, struct XrRenderer* renderer)
     bool environment = renderer->EnvironmentReady &&
                        renderer->ConfigInt[CONFIG_ENVIRONMENT] &&
                        !renderer->ConfigInt[CONFIG_VR] &&
-                       !renderer->ConfigInt[CONFIG_PASSTHROUGH];
+                       !renderer->PassthroughRunning;
 
-    if (engine->PlatformFlag[PLATFORM_EXTENSION_PASSTHROUGH] && renderer->ConfigInt[CONFIG_PASSTHROUGH]) {
-        if (renderer->PassthroughLayer != XR_NULL_HANDLE) {
-            XrCompositionLayerPassthroughFB passthrough_layer = {XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_FB};
-            passthrough_layer.layerHandle = renderer->PassthroughLayer;
-            passthrough_layer.flags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
-            passthrough_layer.space = XR_NULL_HANDLE;
-            renderer->Layers[renderer->LayerCount++].passthrough = passthrough_layer;
-        }
+    if (renderer->PassthroughRunning) {
+        XrCompositionLayerPassthroughFB layer = {XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_FB};
+        layer.layerHandle = renderer->PassthroughLayer;
+        layer.flags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+        layer.space = XR_NULL_HANDLE;
+        renderer->Layers[renderer->LayerCount++].passthrough = layer;
     }
 
     XrFovf fov;
@@ -383,7 +388,7 @@ void XrRendererFinishFrame(struct XrEngine* engine, struct XrRenderer* renderer)
     static float lastFovX = 0;
     static float lastFovY = 0;
     if ((fabs(lastFovX - fovx) > 0.001f) || (fabs(lastFovY - fovy) > 0.001f)) {
-        ALOGE("FoV changed! It is now %.2fx%.2f (scaled by %.1f)", ToDegrees(fovx), ToDegrees(fovy), renderer->FovScale);
+        ALOGV("FoV changed! It is now %.2fx%.2f (scaled by %.1f)", ToDegrees(fovx), ToDegrees(fovy), renderer->FovScale);
         lastFovX = fovx;
         lastFovY = fovy;
     }
@@ -560,7 +565,7 @@ void XrRendererFinishFrame(struct XrEngine* engine, struct XrRenderer* renderer)
     XrCompositionLayerQuad direct_quads[WXR_DIRECT_MAX_QUADS];
     int direct_quad_count = 0;
     struct XrFramebuffer* framebuffer = &renderer->Framebuffer[0];
-    XrDirectOpaqueEyes = renderer->ConfigInt[CONFIG_PASSTHROUGH];
+    XrDirectOpaqueEyes = renderer->PassthroughRunning;
     bool direct = renderer->ConfigInt[CONFIG_VR] &&
                   XrDirectBuildLayer(engine->Session, &direct_layer, direct_views, direct_quads, &direct_quad_count);
     if (direct)
@@ -943,39 +948,32 @@ void XrRendererHandleSessionStateChanges(struct XrEngine* engine, struct XrRende
 
         if (renderer->SessionActive && engine->PlatformFlag[PLATFORM_EXTENSION_REFRESHRATE])
         {
-            int refresh = renderer->ConfigInt[CONFIG_FRAMERATE];
-            if (!pfnRequestDisplayRefreshRate)
+            PFN_xrRequestDisplayRefreshRateFB xrRequestDisplayRefreshRateFB = NULL;
+            if (LOAD_XR_PROC(xrRequestDisplayRefreshRateFB))
             {
-                OXR(xrGetInstanceProcAddr(
-                        engine->Instance,
-                        "xrRequestDisplayRefreshRateFB",
-                        (PFN_xrVoidFunction*)(&pfnRequestDisplayRefreshRate)));
+                OXR(xrRequestDisplayRefreshRateFB(engine->Session, 72.0f));
+                OXR(xrRequestDisplayRefreshRateFB(engine->Session, (float)renderer->ConfigInt[CONFIG_FRAMERATE]));
             }
-            OXR(pfnRequestDisplayRefreshRate(engine->Session, 72.0f));
-            OXR(pfnRequestDisplayRefreshRate(engine->Session, (float)refresh));
         }
 #ifdef ANDROID
         if (renderer->SessionActive && engine->PlatformFlag[PLATFORM_EXTENSION_PERFORMANCE])
         {
-            PFN_xrPerfSettingsSetPerformanceLevelEXT pfnPerfSettingsSetPerformanceLevelEXT = NULL;
-            OXR(xrGetInstanceProcAddr(engine->Instance, "xrPerfSettingsSetPerformanceLevelEXT",
-                                      (PFN_xrVoidFunction*)(&pfnPerfSettingsSetPerformanceLevelEXT)));
-
-            int cpuLevel = renderer->ConfigInt[CONFIG_LEVEL_CPU];
-            int gpuLevel = renderer->ConfigInt[CONFIG_LEVEL_GPU];
-            OXR(pfnPerfSettingsSetPerformanceLevelEXT(engine->Session, XR_PERF_SETTINGS_DOMAIN_CPU_EXT, cpuLevel));
-            OXR(pfnPerfSettingsSetPerformanceLevelEXT(engine->Session, XR_PERF_SETTINGS_DOMAIN_GPU_EXT, gpuLevel));
-
-            PFN_xrSetAndroidApplicationThreadKHR pfnSetAndroidApplicationThreadKHR = NULL;
-            OXR(xrGetInstanceProcAddr(engine->Instance, "xrSetAndroidApplicationThreadKHR",
-                                      (PFN_xrVoidFunction*)(&pfnSetAndroidApplicationThreadKHR)));
-
-            OXR(pfnSetAndroidApplicationThreadKHR(engine->Session,
-                                                  XR_ANDROID_THREAD_TYPE_APPLICATION_MAIN_KHR,
-                                                  engine->MainThreadId));
-            OXR(pfnSetAndroidApplicationThreadKHR(engine->Session,
-                                                  XR_ANDROID_THREAD_TYPE_RENDERER_MAIN_KHR,
-                                                  engine->RenderThreadId));
+            PFN_xrPerfSettingsSetPerformanceLevelEXT xrPerfSettingsSetPerformanceLevelEXT = NULL;
+            if (LOAD_XR_PROC(xrPerfSettingsSetPerformanceLevelEXT))
+            {
+                OXR(xrPerfSettingsSetPerformanceLevelEXT(engine->Session, XR_PERF_SETTINGS_DOMAIN_CPU_EXT,
+                                                         renderer->ConfigInt[CONFIG_LEVEL_CPU]));
+                OXR(xrPerfSettingsSetPerformanceLevelEXT(engine->Session, XR_PERF_SETTINGS_DOMAIN_GPU_EXT,
+                                                         renderer->ConfigInt[CONFIG_LEVEL_GPU]));
+            }
+            PFN_xrSetAndroidApplicationThreadKHR xrSetAndroidApplicationThreadKHR = NULL;
+            if (LOAD_XR_PROC(xrSetAndroidApplicationThreadKHR))
+            {
+                OXR(xrSetAndroidApplicationThreadKHR(engine->Session, XR_ANDROID_THREAD_TYPE_APPLICATION_MAIN_KHR,
+                                                      engine->MainThreadId));
+                OXR(xrSetAndroidApplicationThreadKHR(engine->Session, XR_ANDROID_THREAD_TYPE_RENDERER_MAIN_KHR,
+                                                      engine->RenderThreadId));
+            }
         }
 #endif
     }

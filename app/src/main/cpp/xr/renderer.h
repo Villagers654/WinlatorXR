@@ -105,6 +105,7 @@ struct XrRenderer {
     XrPassthroughFB Passthrough;
     XrPassthroughLayerFB PassthroughLayer;
     bool PassthroughRunning;
+    bool PassthroughFailed;
 
     XrView* Projections;
     XrPosef InvertedViewPose[2][XrMaxFrameSync + 1];
