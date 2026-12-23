@@ -35,6 +35,8 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.function.BooleanSupplier;
 import java.util.function.IntPredicate;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 
 /** One private Proton prefix. All executable assets come from the signed application. */
 public final class EmbeddedRuntime {
@@ -51,9 +53,7 @@ public final class EmbeddedRuntime {
     private static final String GRAPHICS = "graphics_driver/extra_libs.tzst";
     private static final String DXVK = "dxwrapper/dxvk-" + DefaultVersion.PROTON11_DXVK + ".tzst";
     private static final String VKD3D = "dxwrapper/vkd3d-" + DefaultVersion.PROTON11_VKD3D + ".tzst";
-    private static final String[] ARCHIVES = {
-            IMAGE, OXR, COMPOSITE, WINE, PREFIX, FEX, COMMON, AUDIO, WRAPPER, GRAPHICS, DXVK, VKD3D
-    };
+    private static final String[] PROFILE = {FEX, COMMON, AUDIO, WRAPPER, GRAPHICS, DXVK, VKD3D};
 
     public static final String SESSION = "com.winlator.xr.SESSION";
     public static final int STARTED = 1;
@@ -173,6 +173,21 @@ public final class EmbeddedRuntime {
         }
     }
 
+    // A host can update its assets without changing the Android version code.
+    // Read the signed APK's ZIP directory so a repeat launch never decompresses
+    // an archive just to decide whether to refresh the installed files.
+    private static String profileRevision(Context app) throws IOException {
+        StringBuilder revision = new StringBuilder().append(AppUtils.getVersionCode(app));
+        try (ZipFile apk = new ZipFile(app.getApplicationInfo().sourceDir)) {
+            for (String name : PROFILE) {
+                ZipEntry file = apk.getEntry("assets/" + name);
+                if (file == null) throw new IOException("Missing PC VR component " + name);
+                revision.append('/').append(name).append(':').append(file.getCrc());
+            }
+        }
+        return revision.toString();
+    }
+
     // Finish all required overlays before handing control to the VR activity.
     // Only the selected device's DXVK build is installed. VKD3D adds the
     // separate D3D12 DLLs, so games using either API can share this prefix.
@@ -181,9 +196,11 @@ public final class EmbeddedRuntime {
         File windows = new File(drive, "windows");
         File system = new File(windows, "system32");
         File pulse = new File(app.getFilesDir(), "pulseaudio");
-        String revision = AppUtils.getVersionCode(app) + "/" + FEX + "/" + DXVK + "/" + VKD3D;
-        if (revision.equals(container.getExtra("pcvrFiles"))) {
-            if (profileReady(root, windows, pulse)) return;
+        String revision = profileRevision(app);
+        String installed = container.getExtra("pcvrFiles");
+        if (revision.equals(installed) && profileReady(root, windows, pulse)) return;
+        if (!installed.isEmpty()) {
+            // An interrupted update must not leave the old profile marked ready.
             container.putExtra("pcvrFiles", null);
             container.saveData();
         }
@@ -266,15 +283,19 @@ public final class EmbeddedRuntime {
             }
         }
 
-        InputStream open(String name) throws IOException {
-            // A fully installed prefix never opens any setup files.
-            if (offsets.isEmpty()) {
-                for (String file : ARCHIVES) {
-                    try (AssetFileDescriptor fd = assets.openFd(file)) {
-                        offsets.put(file, total);
-                        total += fd.getLength();
-                    }
+        private void measure(String... files) throws IOException {
+            for (String file : files) {
+                try (AssetFileDescriptor fd = assets.openFd(file)) {
+                    offsets.put(file, total);
+                    total += fd.getLength();
                 }
+            }
+        }
+
+        InputStream open(String name) throws IOException {
+            if (offsets.isEmpty()) {
+                measure(IMAGE, OXR, COMPOSITE, WINE, PREFIX);
+                measure(PROFILE);
             }
             done = offsets.get(name);
             check();
