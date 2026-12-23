@@ -17,6 +17,8 @@ import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.Arrays;
+import java.util.List;
 import java.util.function.BooleanSupplier;
 
 /** A single private PC VR prefix, published only after all files are ready. */
@@ -81,6 +83,47 @@ public final class ContainerManager {
         }
     }
 
+    // wine.inf removes the Mono placeholders and comctl32_v6, and wineboot
+    // rewrites iexplore. On Android those operations can follow a prefix link
+    // and delete or overwrite the original PE in the Proton installation.
+    private static final List<String> SETUP_FILES = Arrays.asList(
+            "aspnet_regiis.exe", "ngen.exe", "fusion.dll", "diasymreader.dll",
+            "mscorwks.dll", "regsvcs.exe", "regasm.exe", "servicemodelreg.exe",
+            "presentationfontcache.exe", "comctl32_v6.dll", "iexplore.exe");
+
+    public static boolean hasSetupLinks(File drive) {
+        for (String dir : new String[]{"windows/system32", "windows/syswow64"})
+            for (String name : SETUP_FILES)
+                if (Files.isSymbolicLink(new File(drive, dir + "/" + name).toPath())) return true;
+        return false;
+    }
+
+    // Upgrade older prefixes without reinstalling Proton or touching user files.
+    // Restore both machine types before replacing any links. An interruption
+    // leaves at least one link for the next setup to detect and retry.
+    public static void restoreSetupFiles(InputStream source, File proton, File drive) throws IOException {
+        File system = new File(proton, "lib/wine/aarch64-windows");
+        File wow = new File(proton, "lib/wine/i386-windows");
+        if (!TarCompressorUtils.extract(TarCompressorUtils.Type.ZSTD, source, proton, (file, size) ->
+                (system.equals(file.getParentFile()) || wow.equals(file.getParentFile()))
+                && SETUP_FILES.contains(file.getName()) ? file : null))
+            throw new IOException("Could not restore the Windows setup files.");
+        for (File dir : new File[]{system, wow}) {
+            File target = new File(drive, system.equals(dir) ? "windows/system32" : "windows/syswow64");
+            for (String name : SETUP_FILES) {
+                Path dest = new File(target, name).toPath();
+                if (!Files.isSymbolicLink(dest)) continue;
+                Path copy = Files.createTempFile(target.toPath(), ".setup-", ".tmp");
+                try {
+                    Files.copy(new File(dir, name).toPath(), copy, StandardCopyOption.REPLACE_EXISTING);
+                    Files.move(copy, dest, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                } finally {
+                    Files.deleteIfExists(copy);
+                }
+            }
+        }
+    }
+
     private static void installLibraries(File proton, String arch, File destination,
                                          BooleanSupplier keepGoing) throws IOException {
         File source = new File(proton, "lib/wine/" + arch);
@@ -92,8 +135,10 @@ public final class ContainerManager {
             String name = file.getName();
             Path dest = destination.toPath().resolve(name);
             if (Files.exists(dest)) continue;
-            if (name.equals("iexplore.exe") && arch.equals("aarch64-windows"))
-                file = new File(proton, "lib/wine/i386-windows/iexplore.exe");
+            if (SETUP_FILES.contains(name)) {
+                Files.copy(file.toPath(), dest);
+                continue;
+            }
             // Android can disallow hard links even inside private storage.
             // Keep one copy of each PE file. Both the staging directory and
             // the published prefix have the same depth in the image.

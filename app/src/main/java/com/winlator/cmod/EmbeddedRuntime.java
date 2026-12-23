@@ -124,6 +124,11 @@ public final class EmbeddedRuntime {
                     || !drive.getCanonicalFile().equals(expected))
                 throw new IOException("Could not prepare drive C. Check free space and retry.");
             setup.check();
+            if (ContainerManager.hasSetupLinks(drive)) {
+                try (InputStream source = setup.open(WINE)) {
+                    ContainerManager.restoreSetupFiles(source, proton, drive);
+                }
+            }
             mountDrives(drive.toPath().getParent());
             manager.activateContainer(container);
             installProfile(app, setup, container, image.getRootDir(), drive);
