@@ -25,6 +25,7 @@ struct XrFramebuffer {
     int Width;
     int Height;
     bool Acquired;
+    bool Ready;
     XrSwapchain Handle;
 
     uint32_t SwapchainIndex;
@@ -39,8 +40,9 @@ bool XrFramebufferCreate(struct XrFramebuffer *framebuffer, XrSession session, i
 bool XrFramebufferCreateStatic(struct XrFramebuffer *framebuffer, XrSession session, int width, int height);
 void XrFramebufferDestroy(struct XrFramebuffer *framebuffer);
 
-void XrFramebufferAcquire(struct XrFramebuffer *framebuffer);
-void XrFramebufferRelease(struct XrFramebuffer *framebuffer);
+// Only a successful wait permits drawing. A timeout keeps the image for the next frame.
+bool XrFramebufferAcquire(struct XrFramebuffer *framebuffer);
+bool XrFramebufferRelease(struct XrFramebuffer *framebuffer);
 void XrFramebufferSetCurrent(struct XrFramebuffer *framebuffer);
 
 #if XR_USE_GRAPHICS_API_OPENGL_ES

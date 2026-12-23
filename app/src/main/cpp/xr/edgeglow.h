@@ -62,6 +62,6 @@ void XrEdgeGlowDestroy(struct XrEdgeGlow* edge_glow);
  * glow swapchain. Saves and restores every piece of GL state it touches, because it runs in
  * the middle of a frame the Java renderer owns.
  */
-void XrEdgeGlowRender(struct XrEdgeGlow* edge_glow, unsigned int source_texture,
+bool XrEdgeGlowRender(struct XrEdgeGlow* edge_glow, unsigned int source_texture,
                        float offset_u, float offset_v, float scale_u, float scale_v,
                        float intensity);

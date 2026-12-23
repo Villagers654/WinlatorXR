@@ -264,7 +264,7 @@ void XrRendererLockFrame(struct XrEngine* engine, struct XrRenderer* renderer) {
     renderer->ConfigFloat[CONFIG_VIEWPORT_FOVY] = ToDegrees(fovy);
     renderer->HmdOrientation = XrQuaternionfEulerAngles(renderer->InvertedViewPose[0][renderer->FrameSync].orientation);
     renderer->EdgeGlowRendered = false;
-    renderer->FramebufferDrawn = false;
+    memset(renderer->ScreenReleased, 0, sizeof(renderer->ScreenReleased));
     renderer->OverlayRendered = false;
     renderer->LayerCount = 0;
     memset(renderer->Layers, 0, sizeof(XrCompositorLayer) * XrMaxLayerCount);
@@ -280,15 +280,14 @@ static struct XrFramebuffer* XrRendererGetFramebuffer(struct XrRenderer* rendere
 
 void XrRendererBeginFrame(struct XrRenderer* renderer, int fbo_index)
 {
-    if (fbo_index >= 0) {
-        if (renderer->ConfigInt[CONFIG_CURRENT_FBO] != fbo_index) {
-            XrFramebufferAcquire(XrRendererGetFramebuffer(renderer, fbo_index));
-        } else {
-            XrFramebufferSetCurrent(XrRendererGetFramebuffer(renderer, fbo_index));
-        }
+    renderer->ConfigInt[CONFIG_CURRENT_FBO] = -1;
+    if (fbo_index < 0 || fbo_index > XrOverlayFbo) return;
+    if (!XrFramebufferAcquire(XrRendererGetFramebuffer(renderer, fbo_index))) {
+        // The Java renderer can still draw while this image is unavailable.
+        GL(glBindFramebuffer(GL_FRAMEBUFFER, 0));
+        return;
     }
     renderer->ConfigInt[CONFIG_CURRENT_FBO] = fbo_index;
-    if (fbo_index >= 0) renderer->FramebufferDrawn = true;
 }
 
 /*
@@ -309,7 +308,7 @@ static void XrRendererUpdateEdgeGlow(struct XrRenderer* renderer, int fbo_index)
 
 #if XR_USE_GRAPHICS_API_OPENGL_ES
     struct XrFramebuffer* framebuffer = &renderer->Framebuffer[fbo_index];
-    if (!framebuffer->Acquired) return;
+    if (!framebuffer->Ready) return;
 
     // Matches the sub-rectangle XrRendererFinishFrame hands to the screen layer: the left
     // half of the swapchain under SBS, all of it otherwise.
@@ -320,10 +319,8 @@ static void XrRendererUpdateEdgeGlow(struct XrRenderer* renderer, int fbo_index)
 
     GLuint source = ((XrSwapchainImageOpenGLESKHR*)framebuffer->SwapchainImage)
                             [framebuffer->SwapchainIndex].image;
-    XrEdgeGlowRender(&renderer->EdgeGlow, source, offset_u, 0.0f, scale_u, 1.0f,
-                      (float)intensity / 100.0f);
-    XrFramebufferSetCurrent(framebuffer);
-    renderer->EdgeGlowRendered = true;
+    renderer->EdgeGlowRendered = XrEdgeGlowRender(&renderer->EdgeGlow, source, offset_u,
+                                                 0.0f, scale_u, 1.0f, (float)intensity / 100.0f);
 #endif
 }
 
@@ -332,7 +329,11 @@ void XrRendererEndFrame(struct XrRenderer* renderer)
     int fbo_index = renderer->ConfigInt[CONFIG_CURRENT_FBO];
     if (fbo_index >= 0) {
         XrRendererUpdateEdgeGlow(renderer, fbo_index);
-        XrFramebufferRelease(XrRendererGetFramebuffer(renderer, fbo_index));
+        bool released = XrFramebufferRelease(XrRendererGetFramebuffer(renderer, fbo_index));
+        if (fbo_index == XrOverlayFbo) renderer->OverlayRendered = released;
+        else renderer->ScreenReleased[fbo_index] = released;
+        renderer->ConfigInt[CONFIG_CURRENT_FBO] = -1;
+        GL(glBindFramebuffer(GL_FRAMEBUFFER, 0));
     }
 }
 
@@ -353,8 +354,7 @@ bool XrRendererBeginOverlay(struct XrEngine* engine, struct XrRenderer* renderer
 
     XrRendererEndFrame(renderer);
     XrRendererBeginFrame(renderer, XrOverlayFbo);
-    renderer->OverlayRendered = renderer->Overlay.Acquired;
-    return renderer->OverlayRendered;
+    return renderer->ConfigInt[CONFIG_CURRENT_FBO] == XrOverlayFbo;
 }
 
 void XrRendererFinishFrame(struct XrEngine* engine, struct XrRenderer* renderer)
@@ -500,7 +500,9 @@ void XrRendererFinishFrame(struct XrEngine* engine, struct XrRenderer* renderer)
         renderer->Layers[renderer->LayerCount++].equirect = equirect_layer;
     }
 
-    if (renderer->EdgeGlowRendered)
+    bool screen_ready = renderer->ScreenReleased[0] &&
+                        (!renderer->ConfigInt[CONFIG_AER] || renderer->ScreenReleased[1]);
+    if (screen_ready && renderer->EdgeGlowRendered)
     {
         // The glow is coplanar with the screen and submitted first, so the screen simply
         // paints over the middle of it. Compositor layers are ordered, not depth tested,
@@ -578,10 +580,11 @@ void XrRendererFinishFrame(struct XrEngine* engine, struct XrRenderer* renderer)
         if (direct_layer.viewCount) renderer->Layers[renderer->LayerCount++].projection = direct_layer;
         for (int i = 0; i < direct_quad_count; i++) renderer->Layers[renderer->LayerCount++].quad = direct_quads[i];
     }
-    if (direct && !renderer->FramebufferDrawn)
+    if (!screen_ready)
     {
-        // Nothing was drawn over the direct frames, so the screen swapchain is left out
-        renderer->ConfigFloat[CONFIG_MENU_YAW] = renderer->HmdOrientation.y;
+        // The screen may be skipped for direct frames, or an image may still be busy.
+        if (renderer->ConfigInt[CONFIG_VR])
+            renderer->ConfigFloat[CONFIG_MENU_YAW] = renderer->HmdOrientation.y;
     }
     else if (renderer->ConfigInt[CONFIG_VR])
     {
@@ -778,12 +781,6 @@ void XrRendererFinishFrame(struct XrEngine* engine, struct XrRenderer* renderer)
     end_frame_info.layerCount = renderer->LayerCount;
     end_frame_info.layers = layers;
     OXR(xrEndFrame(engine->Session, &end_frame_info));
-
-    for (int eye = 0; eye < XrMaxNumEyes; eye++) {
-        struct XrFramebuffer* frameBuffer = &renderer->Framebuffer[eye];
-        frameBuffer->SwapchainIndex++;
-        frameBuffer->SwapchainIndex %= frameBuffer->SwapchainLength;
-    }
 }
 
 void XrRendererBindFramebuffer(struct XrRenderer* renderer)
@@ -846,17 +843,18 @@ bool XrRendererSetEnvironment(struct XrEngine* engine, struct XrRenderer* render
     GL(glGetIntegerv(GL_FRAMEBUFFER_BINDING, &previous_framebuffer));
     GL(glGetIntegerv(GL_VIEWPORT, previous_viewport));
 
-    XrFramebufferAcquire(&renderer->Environment);
+    if (!XrFramebufferAcquire(&renderer->Environment)) return false;
     GLuint texture = ((XrSwapchainImageOpenGLESKHR*)renderer->Environment.SwapchainImage)
                              [renderer->Environment.SwapchainIndex].image;
     GL(glBindTexture(GL_TEXTURE_2D, texture));
     GL(glPixelStorei(GL_UNPACK_ALIGNMENT, 4));
     GL(glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, rgba));
     GL(glBindTexture(GL_TEXTURE_2D, 0));
-    XrFramebufferRelease(&renderer->Environment);
+    bool released = XrFramebufferRelease(&renderer->Environment);
 
     GL(glBindFramebuffer(GL_FRAMEBUFFER, previous_framebuffer));
     GL(glViewport(previous_viewport[0], previous_viewport[1], previous_viewport[2], previous_viewport[3]));
+    if (!released) return false;
 #endif
 
 

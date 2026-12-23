@@ -52,33 +52,42 @@ bool XrFramebufferCreateStatic(struct XrFramebuffer *framebuffer, XrSession sess
 void XrFramebufferDestroy(struct XrFramebuffer *framebuffer)
 {
 #if XR_USE_GRAPHICS_API_OPENGL_ES
-    GL(glDeleteFramebuffers(framebuffer->SwapchainLength, framebuffer->GLFrameBuffers));
+    if (framebuffer->GLFrameBuffers)
+    {
+        GL(glDeleteFramebuffers(framebuffer->SwapchainLength, framebuffer->GLFrameBuffers));
+    }
     free(framebuffer->GLFrameBuffers);
 #endif
-    OXR(xrDestroySwapchain(framebuffer->Handle));
+    if (framebuffer->Handle != XR_NULL_HANDLE)
+    {
+        OXR(xrDestroySwapchain(framebuffer->Handle));
+    }
     free(framebuffer->SwapchainImage);
+    memset(framebuffer, 0, sizeof(*framebuffer));
 }
 
-void XrFramebufferAcquire(struct XrFramebuffer *framebuffer)
+bool XrFramebufferAcquire(struct XrFramebuffer *framebuffer)
 {
-    XrSwapchainImageAcquireInfo acquire_info = {XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO, NULL};
-    OXR(xrAcquireSwapchainImage(framebuffer->Handle, &acquire_info, &framebuffer->SwapchainIndex));
-
-    XrSwapchainImageWaitInfo wait_info;
-    wait_info.type = XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO;
-    wait_info.next = NULL;
-    wait_info.timeout = 1000000; /* timeout in nanoseconds */
-    XrResult res = xrWaitSwapchainImage(framebuffer->Handle, &wait_info);
-    int i = 0;
-    while ((res != XR_SUCCESS) && (i < 10))
+    if (framebuffer->Handle == XR_NULL_HANDLE) return false;
+    XrResult result;
+    if (!framebuffer->Acquired)
     {
-        res = xrWaitSwapchainImage(framebuffer->Handle, &wait_info);
-        i++;
-        ALOGV("Retry xrWaitSwapchainImage %d times due XR_TIMEOUT_EXPIRED (duration %lf ms",
-              i, wait_info.timeout * (1E-9));
+        XrSwapchainImageAcquireInfo acquire_info = {XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO, NULL};
+        OXR(result = xrAcquireSwapchainImage(framebuffer->Handle, &acquire_info, &framebuffer->SwapchainIndex));
+        if (XR_FAILED(result)) return false;
+        framebuffer->Acquired = true;
     }
 
-    framebuffer->Acquired = res == XR_SUCCESS;
+    // xrWaitSwapchainImage always waits on the oldest outstanding acquisition.
+    // Keep the same index across timeouts, with a bounded 11 ms wait per frame.
+    if (!framebuffer->Ready)
+    {
+        XrSwapchainImageWaitInfo wait_info = {XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, NULL, 11000000};
+        OXR(result = xrWaitSwapchainImage(framebuffer->Handle, &wait_info));
+        if (result == XR_TIMEOUT_EXPIRED || XR_FAILED(result)) return false;
+        framebuffer->Ready = true;
+    }
+
     XrFramebufferSetCurrent(framebuffer);
 
 #if XR_USE_GRAPHICS_API_OPENGL_ES
@@ -90,18 +99,21 @@ void XrFramebufferAcquire(struct XrFramebuffer *framebuffer)
     GL(glScissor(0, 0, 0, 0));
     GL(glDisable(GL_SCISSOR_TEST));
 #endif
+    return true;
 }
 
-void XrFramebufferRelease(struct XrFramebuffer *framebuffer)
+bool XrFramebufferRelease(struct XrFramebuffer *framebuffer)
 {
-    if (framebuffer->Acquired)
-    {
-        const GLenum depthAttachment[1] = {GL_DEPTH_ATTACHMENT};
-        glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, depthAttachment);
-        XrSwapchainImageReleaseInfo release_info = {XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO, NULL};
-        OXR(xrReleaseSwapchainImage(framebuffer->Handle, &release_info));
-        framebuffer->Acquired = false;
-    }
+    if (!framebuffer->Ready) return false;
+    const GLenum depthAttachment[1] = {GL_DEPTH_ATTACHMENT};
+    glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, depthAttachment);
+    XrSwapchainImageReleaseInfo release_info = {XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO, NULL};
+    XrResult result;
+    OXR(result = xrReleaseSwapchainImage(framebuffer->Handle, &release_info));
+    if (XR_FAILED(result)) return false;
+    framebuffer->Ready = false;
+    framebuffer->Acquired = false;
+    return true;
 }
 
 void XrFramebufferSetCurrent(struct XrFramebuffer *framebuffer)
@@ -141,8 +153,10 @@ bool XrFramebufferCreateGL(struct XrFramebuffer *framebuffer, XrSession session,
     XrResult result;
     OXR(result = xrCreateSwapchain(session, &swapchain_info, &framebuffer->Handle));
     if (XR_FAILED(result)) return false;
-    OXR(xrEnumerateSwapchainImages(framebuffer->Handle, 0, &framebuffer->SwapchainLength, NULL));
-    framebuffer->SwapchainImage = malloc(framebuffer->SwapchainLength * sizeof(XrSwapchainImageOpenGLESKHR));
+    OXR(result = xrEnumerateSwapchainImages(framebuffer->Handle, 0, &framebuffer->SwapchainLength, NULL));
+    if (XR_FAILED(result) || !framebuffer->SwapchainLength) goto fail;
+    framebuffer->SwapchainImage = calloc(framebuffer->SwapchainLength, sizeof(XrSwapchainImageOpenGLESKHR));
+    if (!framebuffer->SwapchainImage) goto fail;
 
     // Populate the swapchain image array.
     for (uint32_t i = 0; i < framebuffer->SwapchainLength; i++)
@@ -151,29 +165,39 @@ bool XrFramebufferCreateGL(struct XrFramebuffer *framebuffer, XrSession session,
         swapchain[i].type = XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR;
         swapchain[i].next = NULL;
     }
-    OXR(xrEnumerateSwapchainImages(framebuffer->Handle, framebuffer->SwapchainLength,
-                                   &framebuffer->SwapchainLength,
-                                   (XrSwapchainImageBaseHeader*)framebuffer->SwapchainImage));
+    OXR(result = xrEnumerateSwapchainImages(framebuffer->Handle, framebuffer->SwapchainLength,
+                                            &framebuffer->SwapchainLength,
+                                            (XrSwapchainImageBaseHeader*)framebuffer->SwapchainImage));
+    if (XR_FAILED(result) || !framebuffer->SwapchainLength) goto fail;
 
-    framebuffer->GLFrameBuffers = (GLuint*)malloc(framebuffer->SwapchainLength * sizeof(GLuint));
+    framebuffer->GLFrameBuffers = calloc(framebuffer->SwapchainLength, sizeof(GLuint));
+    if (!framebuffer->GLFrameBuffers) goto fail;
+    // Creating a menu overlay can happen while the screen is still being drawn.
+    GLint previous_framebuffer;
+    GL(glGetIntegerv(GL_FRAMEBUFFER_BINDING, &previous_framebuffer));
     for (uint32_t i = 0; i < framebuffer->SwapchainLength; i++)
     {
         GLuint color_texture = ((XrSwapchainImageOpenGLESKHR*)framebuffer->SwapchainImage)[i].image;
 
         // Create the frame buffer.
         GL(glGenFramebuffers(1, &framebuffer->GLFrameBuffers[i]));
+        if (!framebuffer->GLFrameBuffers[i]) goto fail;
         GL(glBindFramebuffer(GL_FRAMEBUFFER, framebuffer->GLFrameBuffers[i]));
         GL(glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
                                   color_texture, 0));
         GL(GLenum renderFramebufferStatus = glCheckFramebufferStatus(GL_FRAMEBUFFER));
-        GL(glBindFramebuffer(GL_FRAMEBUFFER, 0));
+        GL(glBindFramebuffer(GL_FRAMEBUFFER, previous_framebuffer));
         if (renderFramebufferStatus != GL_FRAMEBUFFER_COMPLETE)
         {
             ALOGE("Incomplete frame buffer object: %d", renderFramebufferStatus);
-            return false;
+            goto fail;
         }
     }
 
     return true;
+
+fail:
+    XrFramebufferDestroy(framebuffer);
+    return false;
 }
 #endif

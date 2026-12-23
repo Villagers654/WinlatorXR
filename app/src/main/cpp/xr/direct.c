@@ -447,12 +447,13 @@ static bool load_egl(void)
     return loaded > 0;
 }
 
-static void release_buffer_gl(struct buffer* b)
+static void clear_import(struct buffer* b)
 {
     if (b->fbo) glDeleteFramebuffers(1, &b->fbo);
     if (b->texture) glDeleteTextures(1, &b->texture);
     if (b->image) p_eglDestroyImageKHR(eglGetCurrentDisplay(), b->image);
-    AHardwareBuffer_release(b->buffer);
+    b->fbo = b->texture = 0;
+    b->image = EGL_NO_IMAGE_KHR;
 }
 
 /* Drops buffers from connections that have ended. Called with g_lock held. */
@@ -460,8 +461,10 @@ static void collect_locked(void)
 {
     int kept = 0;
     for (int i = 0; i < g_buffer_count; i++) {
-        if (g_buffers[i].generation != g_generation) release_buffer_gl(&g_buffers[i]);
-        else g_buffers[kept++] = g_buffers[i];
+        if (g_buffers[i].generation != g_generation) {
+            clear_import(&g_buffers[i]);
+            AHardwareBuffer_release(g_buffers[i].buffer);
+        } else g_buffers[kept++] = g_buffers[i];
     }
     if (kept != g_buffer_count) g_shown_valid = false;
     g_buffer_count = kept;
@@ -489,9 +492,13 @@ static struct buffer* find_buffer(uint32_t slot, uint32_t layer)
             glGenFramebuffers(1, &b->fbo);
             glBindFramebuffer(GL_READ_FRAMEBUFFER, b->fbo);
             glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, b->texture, 0);
-            if (glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
-                LOG("slot %u layer %u: framebuffer incomplete", slot, layer);
+            GLenum status = glCheckFramebufferStatus(GL_READ_FRAMEBUFFER);
             glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+            if (status != GL_FRAMEBUFFER_COMPLETE) {
+                LOG("slot %u layer %u: framebuffer incomplete", slot, layer);
+                clear_import(b);
+                return NULL;
+            }
         }
         return b;
     }
@@ -499,7 +506,7 @@ static struct buffer* find_buffer(uint32_t slot, uint32_t layer)
 }
 
 /* Makes the GPU, not this thread, wait for the bridge's copy. Takes the fd. */
-static void gpu_wait(int fd)
+static bool gpu_wait(int fd)
 {
     const EGLint attrs[] = { EGL_SYNC_NATIVE_FENCE_FD_ANDROID, fd, EGL_NONE };
     EGLDisplay display = eglGetCurrentDisplay();
@@ -507,12 +514,13 @@ static void gpu_wait(int fd)
     if (sync == EGL_NO_SYNC_KHR) {
         /* EGL only takes the fd on success: wait on the CPU instead, then drop it. */
         struct pollfd p = { fd, POLLIN, 0 };
-        poll(&p, 1, 50);
+        bool signaled = poll(&p, 1, 50) == 1 && (p.revents & POLLIN);
         close(fd);
-        return;
+        return signaled;
     }
-    p_eglWaitSyncKHR(display, sync, 0);
+    bool queued = p_eglWaitSyncKHR(display, sync, 0) == EGL_TRUE;
     p_eglDestroySyncKHR(display, sync);
+    return queued;
 }
 
 static bool ensure_eyes(XrSession session, int width, int height)
@@ -521,10 +529,12 @@ static bool ensure_eyes(XrSession session, int width, int height)
      * layer would then use them anyway - drop the frame instead */
     if (width <= 0 || height <= 0) return false;
     if (g_eye_width == width && g_eye_height == height) return true;
+    for (int eye = 0; eye < WXR_DIRECT_MAX_VIEWS; eye++)
+        XrFramebufferDestroy(&g_eyes[eye]);
+    g_eye_width = g_eye_height = 0;
     for (int eye = 0; eye < WXR_DIRECT_MAX_VIEWS; eye++) {
-        if (g_eye_width) XrFramebufferDestroy(&g_eyes[eye]);
         if (!XrFramebufferCreate(&g_eyes[eye], session, width, height)) {
-            g_eye_width = g_eye_height = 0;
+            for (int i = 0; i < eye; i++) XrFramebufferDestroy(&g_eyes[i]);
             return false;
         }
     }
@@ -547,16 +557,12 @@ static bool ensure_quad(XrSession session, uint32_t q, int width, int height)
 }
 
 /* Waits for the bridge's copy (taking the fd), then copies rect of src into the whole of target. */
-static void blit(struct XrFramebuffer* target, int width, int height, struct buffer* src, const int32_t* r, int fd, bool opaque, bool key)
+static bool blit(struct XrFramebuffer* target, int width, int height, struct buffer* src, const int32_t* r, int fd, bool opaque, bool key)
 {
-    gpu_wait(fd);
-    target->SwapchainIndex++;
-    target->SwapchainIndex %= target->SwapchainLength;
-    XrFramebufferAcquire(target);
+    if (!gpu_wait(fd) || !XrFramebufferAcquire(target)) return false;
     if (key && key_program()) {
         key_copy(width, height, src, r);
-        XrFramebufferRelease(target);
-        return;
+        return XrFramebufferRelease(target);
     }
     glBindFramebuffer(GL_READ_FRAMEBUFFER, src->fbo);
     /* The buffer's rows run top-down, a GL swapchain image's bottom-up. */
@@ -571,7 +577,7 @@ static void blit(struct XrFramebuffer* target, int width, int height, struct buf
         glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     }
-    XrFramebufferRelease(target);
+    return XrFramebufferRelease(target);
 }
 
 /* Copies a newly arrived frame into the eye and quad swapchains. Takes the fds. */
@@ -587,6 +593,8 @@ static void take_frame(XrSession session, struct wxr_direct_frame* frame, int* f
         ok = (src[v] = find_buffer(frame->views[v].slot, frame->views[v].layer)) != NULL;
     for (q = 0; ok && q < frame->quad_count; q++)
         ok = (src[frame->view_count + q] = find_buffer(frame->quads[q].slot, frame->quads[q].layer)) != NULL;
+    /* Resizing can destroy old swapchains. Only publish a complete set of new images. */
+    g_shown_valid = false;
     /* A negative extent is a flipped image (inverted texture bounds): the blit flips it back */
     if (ok && frame->view_count)
         ok = ensure_eyes(session, abs(frame->views[0].rect[2]), abs(frame->views[0].rect[3]));
@@ -597,13 +605,15 @@ static void take_frame(XrSession session, struct wxr_direct_frame* frame, int* f
         return;
     }
 
+    /* Consume every fence even if one view is unavailable. */
     for (v = 0; v < frame->view_count; v++)
-        blit(&g_eyes[v], g_eye_width, g_eye_height, src[v], frame->views[v].rect, fds[v], XrDirectOpaqueEyes,
-             XrDirectOpaqueEyes && XrDirectKeyMode);
+        if (!blit(&g_eyes[v], g_eye_width, g_eye_height, src[v], frame->views[v].rect, fds[v],
+                  XrDirectOpaqueEyes, XrDirectOpaqueEyes && XrDirectKeyMode)) ok = false;
     for (q = 0; q < frame->quad_count; q++)
-        blit(&g_quads[q], g_quad_width[q], g_quad_height[q], src[frame->view_count + q],
-             frame->quads[q].rect, fds[frame->view_count + q], false, false);
+        if (!blit(&g_quads[q], g_quad_width[q], g_quad_height[q], src[frame->view_count + q],
+                  frame->quads[q].rect, fds[frame->view_count + q], false, false)) ok = false;
     glBindFramebuffer(GL_FRAMEBUFFER, 0);  /* the released images are not a place to draw */
+    if (!ok) return;
     g_shown = *frame;
     g_shown_valid = true;
 }

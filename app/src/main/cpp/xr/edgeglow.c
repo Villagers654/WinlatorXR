@@ -209,11 +209,11 @@ void XrEdgeGlowDestroy(struct XrEdgeGlow* edge_glow)
     edge_glow->Initialized = false;
 }
 
-void XrEdgeGlowRender(struct XrEdgeGlow* edge_glow, unsigned int source_texture,
+bool XrEdgeGlowRender(struct XrEdgeGlow* edge_glow, unsigned int source_texture,
                        float offset_u, float offset_v, float scale_u, float scale_v,
                        float intensity)
 {
-    if (!edge_glow->Initialized) return;
+    if (!edge_glow->Initialized) return false;
 
 #if XR_USE_GRAPHICS_API_OPENGL_ES
     // This runs inside a frame the Java renderer owns, so everything touched is put back.
@@ -240,7 +240,10 @@ void XrEdgeGlowRender(struct XrEdgeGlow* edge_glow, unsigned int source_texture,
     GL(glGetIntegerv(GL_SCISSOR_BOX, prev_scissor));
     GL(glGetFloatv(GL_COLOR_CLEAR_VALUE, prev_clear_colour));
 
-    XrFramebufferAcquire(&edge_glow->Framebuffer);
+    if (!XrFramebufferAcquire(&edge_glow->Framebuffer)) {
+        GL(glActiveTexture((GLenum)prev_active_texture));
+        return false;
+    }
 
     GL(glDisable(GL_BLEND));
     GL(glDisable(GL_DEPTH_TEST));
@@ -264,7 +267,7 @@ void XrEdgeGlowRender(struct XrEdgeGlow* edge_glow, unsigned int source_texture,
 
     GL(glDrawArrays(GL_TRIANGLES, 0, 3));
 
-    XrFramebufferRelease(&edge_glow->Framebuffer);
+    bool released = XrFramebufferRelease(&edge_glow->Framebuffer);
 
     GL(glBindSampler(0, (GLuint)prev_sampler));
     GL(glBindTexture(GL_TEXTURE_2D, (GLuint)prev_texture));
@@ -281,5 +284,8 @@ void XrEdgeGlowRender(struct XrEdgeGlow* edge_glow, unsigned int source_texture,
     if (prev_scissor_test) GL(glEnable(GL_SCISSOR_TEST));
     if (prev_cull) GL(glEnable(GL_CULL_FACE));
     if (prev_stencil) GL(glEnable(GL_STENCIL_TEST));
+    return released;
+#else
+    return false;
 #endif
 }

@@ -88,7 +88,7 @@ struct XrRenderer {
     bool EnvironmentReady;
     struct XrEdgeGlow EdgeGlow;
     bool EdgeGlowRendered;
-    bool FramebufferDrawn;
+    bool ScreenReleased[XrMaxNumEyes];
     struct XrFramebuffer Overlay;
     bool OverlayCreated;
     bool OverlayFailed;
