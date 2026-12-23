@@ -71,6 +71,8 @@ public class XrRenderer extends GLRenderer {
     private boolean xrFrameStarted = false;
     private boolean directActive = false;
     private boolean directFeed = false;
+    private boolean receivingDirect;
+    private boolean firstDirectFrame = true;
     private final HashSet<Drawable> hiddenContents = new HashSet<>();
     private boolean screenBound = true;
     private boolean sbs = false;
@@ -200,7 +202,13 @@ public class XrRenderer extends GLRenderer {
             // PC VR frames arriving directly replace the game window, so the screen swapchain
             // is only needed for what is drawn over them: the FPS panel and XR dialogs
             // Native only shows them in VR mode, so another window on top (the task manager) is drawn instead
-            directFeed = xrFrameStarted && XrActivity.getInstance().nativeIsDirectActive();
+            int directState = xrFrameStarted ? XrActivity.getInstance().nativeGetDirectState() : XrActivity.DIRECT_NONE;
+            directFeed = directState == XrActivity.DIRECT_ACTIVE;
+            receivingDirect = XrActivity.isVR && directState != XrActivity.DIRECT_NONE;
+            if (receivingDirect && firstDirectFrame) {
+                firstDirectFrame = false;
+                XrActivity.getInstance().onGameFrameReady();
+            }
             directActive = directFeed && fullscreen;
             screenBound = !directActive || XrActivity.showFPS || !XrContentDialog.getInstances().isEmpty();
             if (!screenBound) {
@@ -214,7 +222,7 @@ public class XrRenderer extends GLRenderer {
             fullscreen = false;
             // Left set from the last frame before shutdown, postFrame would keep ending frames on a
             // destroyed session until the unreset layer count overflowed the stack and killed the app
-            xrFrameReady = xrFrameStarted = false;
+            xrFrameReady = xrFrameStarted = receivingDirect = false;
         }
     }
 
@@ -283,7 +291,8 @@ public class XrRenderer extends GLRenderer {
                 int top = renderableWindows.size() - 1;
                 while (top > 0 && renderableWindows.get(top).content.width <= 1 && renderableWindows.get(top).content.height <= 1) top--;
                 RenderableWindow window = renderableWindows.get(top);
-                vrWindowOnTop = (window.rootX == 0) && (window.rootY == 0);
+                vrWindowOnTop = (window.rootX == 0 && window.rootY == 0) ||
+                        (receivingDirect && window.content.width <= 1 && window.content.height <= 1);
                 // This is the window renderWindows draws, so its redraws are the frame rate
                 // the user is watching - not those of a launcher still ticking away behind it.
                 fpsOverlay.setTrackedContent(window.content);
@@ -295,9 +304,16 @@ public class XrRenderer extends GLRenderer {
                 }
                 taskManagerOnTop = onTop;
             }
-        }  else if ((System.currentTimeMillis() - timestampHadWindow > 5000)) {
-            if (autoclose && XrActivity.isEnabled(null)) {
-                XrActivity.getInstance().runOnUiThread(() -> XrActivity.getInstance().closeSession());
+        } else {
+            // Direct OpenXR games do not have to create a desktop mirror.
+            taskManagerOnTop = false;
+            vrWindowOnTop = receivingDirect;
+            if (receivingDirect) timestampHadWindow = System.currentTimeMillis();
+            XrActivity activity = XrActivity.getInstance();
+            if (autoclose && activity != null && !activity.isHostManaged() &&
+                    System.currentTimeMillis() - timestampHadWindow > 5000) {
+                timestampHadWindow = Long.MAX_VALUE;
+                activity.runOnUiThread(activity::exitApp);
             }
         }
     }

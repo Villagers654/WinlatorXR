@@ -21,6 +21,8 @@ package com.winlator.xr;
 import android.app.Activity;
 import android.os.Binder;
 import android.os.Handler;
+import android.os.IBinder;
+import android.os.RemoteException;
 import android.os.Looper;
 import android.os.ResultReceiver;
 import com.winlator.cmod.EmbeddedRuntime;
@@ -56,6 +58,11 @@ public class XrActivity extends XServerDisplayActivity {
     private static volatile boolean xrShutDown = false;
     private boolean closing = false;
     private ResultReceiver host;
+    private volatile boolean hostManaged;
+
+    public boolean isHostManaged() {
+        return hostManaged;
+    }
     private boolean exitRequestHandled = false;
 
     // Configuration flags
@@ -174,10 +181,22 @@ public class XrActivity extends XServerDisplayActivity {
         // status file. The local binder stays alive for this VR process.
         host = getIntent().getParcelableExtra(EmbeddedRuntime.SESSION);
         if (host != null) {
+            // The host tracks the game process across splash windows and games without
+            // a mirror. Restore standalone behaviour if Android reclaims the host.
+            IBinder owner = getIntent().getExtras().getBinder(EmbeddedRuntime.OWNER);
+            if (owner != null) {
+                hostManaged = true;
+                try {
+                    owner.linkToDeath(() -> hostManaged = false, 0);
+                } catch (RemoteException gone) {
+                    hostManaged = false;
+                }
+            }
             Bundle result = new Bundle();
             result.putBinder(EmbeddedRuntime.SESSION, new Binder());
             result.putParcelable(EmbeddedRuntime.CONTROL, new ResultReceiver(new Handler(Looper.getMainLooper())) {
                 @Override protected void onReceiveResult(int code, Bundle args) {
+                    if (code == EmbeddedRuntime.DETACH) hostManaged = false;
                     if (code == EmbeddedRuntime.FINISH && !closing && !isFinishing()) exitApp();
                 }
             });
@@ -465,7 +484,10 @@ public class XrActivity extends XServerDisplayActivity {
     public native boolean nativeIsSharpeningSupported();
     public native void nativeSetUseVR(boolean enabled);
     public native void nativeSetVRApp(boolean enabled);
-    public native boolean nativeIsDirectActive();
+    // Matches XrDirectState in direct_app.h.
+    public static final int DIRECT_NONE = 0;
+    public static final int DIRECT_ACTIVE = 2;
+    public native int nativeGetDirectState();
     public native float nativeGetDirectFps();
     public native int[] nativeGetRecommendedEyeSize();
     public native String nativeGetVisibilityMask();

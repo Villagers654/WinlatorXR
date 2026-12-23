@@ -34,6 +34,8 @@ import com.winlator.xr.XrActivity;
 import com.winlator.cmod.xserver.Drawable;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 
 public class XrContentDialog extends Dialog {
     protected View contentView;
@@ -45,7 +47,9 @@ public class XrContentDialog extends Dialog {
     private Canvas canvas;
     private Canvas canvasCopy;
     private Drawable drawable;
-    private static ArrayList<XrContentDialog> instances = new ArrayList<>();
+    // The UI thread publishes one snapshot per change. Input and rendering
+    // can read the same stack without racing a dismissal or copying it per eye.
+    private static volatile List<XrContentDialog> instances = Collections.emptyList();
 
     public XrContentDialog(@NonNull Context context, int layoutResId) {
         super(context, layoutResId);
@@ -59,12 +63,16 @@ public class XrContentDialog extends Dialog {
     @Override
     public void show() {
         super.show();
-        instances.add(this);
+        if (instances.contains(this)) return;
+        List<XrContentDialog> next = new ArrayList<>(instances);
+        next.add(this);
+        instances = Collections.unmodifiableList(next);
     }
 
     @Override
     public void dismiss() {
-        instances.remove(this);
+        List<XrContentDialog> next = new ArrayList<>(instances);
+        if (next.remove(this)) instances = Collections.unmodifiableList(next);
         super.dismiss();
     }
 
@@ -172,10 +180,11 @@ public class XrContentDialog extends Dialog {
     }
 
     public static XrContentDialog getFrontInstance() {
-        return instances.isEmpty() ? null : instances.get(instances.size() - 1);
+        List<XrContentDialog> stack = instances;
+        return stack.isEmpty() ? null : stack.get(stack.size() - 1);
     }
 
-    public static ArrayList<XrContentDialog> getInstances() {
-        return new ArrayList<>(instances);
+    public static List<XrContentDialog> getInstances() {
+        return instances;
     }
 }

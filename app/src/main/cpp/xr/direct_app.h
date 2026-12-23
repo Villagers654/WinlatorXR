@@ -45,9 +45,11 @@ bool XrDirectBuildLayer(XrSession session, XrCompositionLayerProjection* layer,
                         XrCompositionLayerProjectionView* views,
                         XrCompositionLayerQuad* quads, int* quad_count);
 
-/* Render thread: true while the last layer built came from the bridge, so the
- * app need not draw the game window into its own screen swapchain. */
-bool XrDirectIsActive(void);
+/* The first bridge frame may arrive before Wine has any window. The renderer
+ * needs to enter VR to present that frame, but can only skip drawing its own
+ * swapchain once the bridge layer has been built successfully. */
+enum XrDirectState { XR_DIRECT_NONE, XR_DIRECT_PENDING, XR_DIRECT_ACTIVE };
+enum XrDirectState XrDirectGetState(void);
 
 /* Render thread: forces the eye copies' alpha to 1, for blending over passthrough. */
 extern bool XrDirectOpaqueEyes;

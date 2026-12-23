@@ -653,9 +653,9 @@ Java_com_winlator_xr_XrActivity_nativeSetVRApp(JNIEnv *env, jobject obj, jboolea
     xr_vr_app = enabled;
 }
 
-JNIEXPORT jboolean JNICALL
-Java_com_winlator_xr_XrActivity_nativeIsDirectActive(JNIEnv *env, jobject obj) {
-    return XrDirectIsActive();
+JNIEXPORT jint JNICALL
+Java_com_winlator_xr_XrActivity_nativeGetDirectState(JNIEnv *env, jobject obj) {
+    return XrDirectGetState();
 }
 
 JNIEXPORT jfloat JNICALL

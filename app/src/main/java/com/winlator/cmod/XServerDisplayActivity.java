@@ -438,7 +438,7 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
             public void onUpdateWindowContent(Window window) {
                 if (!winStarted[0] && window.isApplicationWindow()) {
                     xServerView.getRenderer().setCursorVisible(true);
-                    runOnUiThread(startupDialog::onGameWindowReady);
+                    onGameFrameReady();
                     winStarted[0] = true;
                 }
 
@@ -700,6 +700,10 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
     protected void onDestroy() {
         if (startupDialog != null) startupDialog.dismiss();
         super.onDestroy();
+    }
+
+    public void onGameFrameReady() {
+        runOnUiThread(startupDialog::onGameWindowReady);
     }
 
     public void exitApp() {

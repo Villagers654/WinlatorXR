@@ -5,6 +5,8 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.res.AssetFileDescriptor;
 import android.content.res.AssetManager;
+import android.os.Binder;
+import android.os.Bundle;
 import android.os.ResultReceiver;
 
 import com.winlator.cmod.container.Container;
@@ -62,6 +64,8 @@ public final class EmbeddedRuntime {
     public static final int STARTED = 1;
     public static final int FINISH = 2;
     public static final int START_FAILED = 3;
+    public static final int DETACH = 4;
+    public static final String OWNER = "com.winlator.xr.OWNER";
     public static final String XR_RESULT = "com.winlator.xr.RESULT";
     public static final String CONTROL = "com.winlator.xr.CONTROL";
 
@@ -79,7 +83,10 @@ public final class EmbeddedRuntime {
 
     public static Intent launch(Context context, String game, String executable,
                                 String arguments, boolean direct, ResultReceiver receiver) {
+        Bundle owner = new Bundle();
+        if (receiver != null) owner.putBinder(OWNER, new Binder());
         return new Intent(context, XrDevice.getRuntime())
+                .putExtras(owner)
                 .putExtra("game", game)
                 .putExtra("executable", executable)
                 .putExtra("arguments", arguments)

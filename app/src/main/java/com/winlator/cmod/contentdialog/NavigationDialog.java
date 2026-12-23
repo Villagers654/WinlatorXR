@@ -89,7 +89,7 @@ public class NavigationDialog extends ContentDialog {
             layout.setPadding(padding, padding, padding, padding);
             layout.setOrientation(LinearLayout.VERTICAL);
             layout.setOnClickListener(view -> {
-                ArrayList<XrContentDialog> before = XrContentDialog.getInstances();
+                List<XrContentDialog> before = XrContentDialog.getInstances();
                 if (context.onNavigationItemSelected(item)) {
                     // Pause is a toggle, so the menu stays up to show it took and to undo it.
                     // It swaps the item's icon between pause and play, so pick that up.
@@ -170,7 +170,7 @@ public class NavigationDialog extends ContentDialog {
      * a page, is not this menu's to step back from - and only if it has no use for B itself.
      * Closing it first is what saves the page.
      */
-    private static void offerBackToMenu(XServerDisplayActivity context, ArrayList<XrContentDialog> before) {
+    private static void offerBackToMenu(XServerDisplayActivity context, List<XrContentDialog> before) {
         if (!XrActivity.isEnabled(context)) return;
         XrContentDialog front = XrContentDialog.getFrontInstance();
         if (!(front instanceof ContentDialog) || before.contains(front)) return;

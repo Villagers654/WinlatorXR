@@ -88,6 +88,7 @@ static void reset(void)
 {
     pthread_mutex_lock(&g_lock);
     drop_frame_locked();
+    g_frame_time = 0;
     g_generation++;  /* the render thread releases the old buffers */
     pthread_mutex_unlock(&g_lock);
 }
@@ -695,17 +696,20 @@ bool XrDirectBuildLayer(XrSession session, XrCompositionLayerProjection* layer,
     return true;
 }
 
-bool XrDirectIsActive(void)
+enum XrDirectState XrDirectGetState(void)
 {
     bool recent;
     pthread_mutex_lock(&g_lock);
     recent = g_frame_time > 0 && now_ms() - g_frame_time < FRAME_TIMEOUT_MS;
     pthread_mutex_unlock(&g_lock);
-    return recent && g_shown_valid && g_resolve_space &&
-           (!g_shown.view_count || g_resolve_space(g_shown.space) != XR_NULL_HANDLE);
+    if (!recent) return XR_DIRECT_NONE;
+    if (!g_shown_valid || !g_resolve_space ||
+        (g_shown.view_count && g_resolve_space(g_shown.space) == XR_NULL_HANDLE))
+        return XR_DIRECT_PENDING;
+    return XR_DIRECT_ACTIVE;
 }
 
 float XrDirectFps(void)
 {
-    return XrDirectIsActive() ? g_fps : 0.0f;
+    return XrDirectGetState() == XR_DIRECT_ACTIVE ? g_fps : 0.0f;
 }
