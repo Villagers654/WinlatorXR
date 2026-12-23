@@ -26,14 +26,14 @@
             android:launchMode="singleTask" android:process=":vr_process"
             android:taskAffinity="${applicationId}.vr" android:excludeFromRecents="true"
             android:resizeableActivity="false" android:screenOrientation="landscape"
-            android:theme="@style/AppThemeFullscreen"
+            android:theme="@style/AppThemeFullscreen.Dark"
             android:configChanges="density|orientation|screenSize|keyboard|keyboardHidden|uiMode" />
     <activity
             android:name="com.winlator.xr.runtime.Pico" android:exported="false"
             android:launchMode="singleTask" android:process=":vr_process"
             android:taskAffinity="${applicationId}.vr" android:excludeFromRecents="true"
             android:resizeableActivity="false" android:screenOrientation="landscape"
-            android:theme="@style/AppThemeFullscreen"
+            android:theme="@style/AppThemeFullscreen.Dark"
             android:configChanges="density|orientation|screenSize|keyboard|keyboardHidden|uiMode">
       <meta-data android:name="pvr.app.type" android:value="vr" />
       <intent-filter>
@@ -46,7 +46,7 @@
             android:launchMode="singleTask" android:process=":vr_process"
             android:taskAffinity="${applicationId}.vr" android:excludeFromRecents="true"
             android:resizeableActivity="false" android:screenOrientation="landscape"
-            android:theme="@style/AppThemeFullscreen"
+            android:theme="@style/AppThemeFullscreen.Dark"
             android:configChanges="density|orientation|screenSize|keyboard|keyboardHidden|uiMode">
       <intent-filter>
         <action android:name="android.intent.action.VIEW" />
@@ -58,7 +58,7 @@
             android:launchMode="singleTask" android:process=":vr_process"
             android:taskAffinity="${applicationId}.vr" android:excludeFromRecents="true"
             android:resizeableActivity="false" android:screenOrientation="landscape"
-            android:theme="@style/AppThemeFullscreen"
+            android:theme="@style/AppThemeFullscreen.Dark"
             android:configChanges="density|orientation|screenSize|keyboard|keyboardHidden|uiMode">
       <intent-filter>
         <action android:name="android.intent.action.VIEW" />
