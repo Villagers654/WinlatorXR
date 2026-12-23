@@ -24,6 +24,11 @@ EGLImageKHR createImageKHR(AHardwareBuffer* hardwareBuffer, int textureId) {
         return NULL;
     }
 
+    if (eglGetCurrentContext() == EGL_NO_CONTEXT) {
+        printf("Cannot import a hardware buffer without a current GL context\n");
+        return NULL;
+    }
+
     const EGLint attribList[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
     AHardwareBuffer_acquire(hardwareBuffer);
 
@@ -48,24 +53,30 @@ EGLImageKHR createImageKHR(AHardwareBuffer* hardwareBuffer, int textureId) {
         return NULL;
     }
 
-    glBindTexture(GL_TEXTURE_2D, textureId);
-    if (glGetError() != GL_NO_ERROR) {
-        printf("Failed to bind texture\n");
-        eglDestroyImageKHR(eglDisplay, imageKHR);
-        AHardwareBuffer_release(hardwareBuffer);
-        return NULL;
+    // The window renderer and OpenXR share this context. An outstanding
+    // error from the previous draw does not mean this buffer failed to bind.
+    GLenum error;
+    while ((error = glGetError()) != GL_NO_ERROR) {
+        printf("Pending GL error before image import: 0x%x\n", error);
+        if (error == GL_CONTEXT_LOST_KHR) break;
+    }
+    if (error == GL_NO_ERROR) {
+        glBindTexture(GL_TEXTURE_2D, textureId);
+        error = glGetError();
+        if (error == GL_NO_ERROR) {
+            glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, imageKHR);
+            error = glGetError();
+            glBindTexture(GL_TEXTURE_2D, 0);
+        }
     }
 
-    glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, imageKHR);
-    if (glGetError() != GL_NO_ERROR) {
-        printf("Failed to bind EGLImage to texture\n");
+    // GPUImage owns the original reference until it destroys the EGL image.
+    AHardwareBuffer_release(hardwareBuffer);
+    if (error != GL_NO_ERROR) {
+        printf("Failed to bind EGL image to texture: 0x%x\n", error);
         eglDestroyImageKHR(eglDisplay, imageKHR);
-        AHardwareBuffer_release(hardwareBuffer);
         return NULL;
     }
-
-    glBindTexture(GL_TEXTURE_2D, 0);
-
     return imageKHR;
 }
 

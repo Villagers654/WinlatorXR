@@ -29,7 +29,7 @@
 
 bool XrFramebufferCreate(struct XrFramebuffer *framebuffer, XrSession session, int width, int height)
 {
-    memset(framebuffer, 0, sizeof(framebuffer));
+    memset(framebuffer, 0, sizeof(*framebuffer));
 
 #if XR_USE_GRAPHICS_API_OPENGL_ES
     return XrFramebufferCreateGL(framebuffer, session, width, height, 0);
@@ -116,7 +116,11 @@ void XrFramebufferSetCurrent(struct XrFramebuffer *framebuffer)
 bool XrFramebufferCreateGL(struct XrFramebuffer *framebuffer, XrSession session, int width, int height,
                            XrSwapchainCreateFlags create_flags)
 {
-    glDisable(GL_FRAMEBUFFER_SRGB);
+    // GLES only accepts this toggle with EXT_sRGB_write_control. Otherwise
+    // writes are always encoded and glDisable leaves GL_INVALID_ENUM behind.
+    const char *extensions = (const char *)glGetString(GL_EXTENSIONS);
+    if (extensions && strstr(extensions, "GL_EXT_sRGB_write_control"))
+        glDisable(GL_FRAMEBUFFER_SRGB);
     XrSwapchainCreateInfo swapchain_info;
     memset(&swapchain_info, 0, sizeof(swapchain_info));
     swapchain_info.type = XR_TYPE_SWAPCHAIN_CREATE_INFO;
@@ -132,7 +136,7 @@ bool XrFramebufferCreateGL(struct XrFramebuffer *framebuffer, XrSession session,
     framebuffer->Height = swapchain_info.height;
 
     // Create the color swapchain.
-    swapchain_info.format = GL_SRGB8_ALPHA8;;
+    swapchain_info.format = GL_SRGB8_ALPHA8;
     swapchain_info.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
     XrResult result;
     OXR(result = xrCreateSwapchain(session, &swapchain_info, &framebuffer->Handle));
