@@ -233,8 +233,25 @@ XrResult XrEngineEnter(struct XrEngine* engine)
     graphics_binding_gl.type = XR_TYPE_GRAPHICS_BINDING_OPENGL_ES_ANDROID_KHR;
     graphics_binding_gl.next = NULL;
     graphics_binding_gl.display = eglGetCurrentDisplay();
-    graphics_binding_gl.config = NULL;
     graphics_binding_gl.context = eglGetCurrentContext();
+    // Runtimes can create a shared context from the supplied config. Passing
+    // NULL for a config-backed context fails on some Android EGL drivers.
+    EGLint config_id;
+    if (!eglQueryContext(graphics_binding_gl.display, graphics_binding_gl.context, EGL_CONFIG_ID, &config_id))
+    {
+        ALOGE("Unable to query the current EGL context: %#x", eglGetError());
+        return XR_ERROR_GRAPHICS_DEVICE_INVALID;
+    }
+    if (config_id != 0) // EGL_KHR_no_config_context reports zero.
+    {
+        const EGLint attributes[] = {EGL_CONFIG_ID, config_id, EGL_NONE};
+        EGLint count;
+        if (!eglChooseConfig(graphics_binding_gl.display, attributes, &graphics_binding_gl.config, 1, &count) || count != 1)
+        {
+            ALOGE("Unable to find EGL config %d for OpenXR", config_id);
+            return XR_ERROR_GRAPHICS_DEVICE_INVALID;
+        }
+    }
     session_info.next = &graphics_binding_gl;
 #endif
     session_info.type = XR_TYPE_SESSION_CREATE_INFO;
