@@ -28,6 +28,9 @@ processes have the same Android UID. Only launch trusted games.
    `bin/wineserver` and `lib/wine/aarch64-unix/wine-preloader` under
    `lib/arm64-v8a/` as `libwineserver.so` and `libwine_preloader.so`.
    The CMake install already includes the host-aware `libwine_loader.so`.
+   The API 29 build also installs `libandroid10.so`. Wine loads it only on
+   Android 10 so the bundled GStreamer and FFmpeg libraries can use file
+   metadata and the NDK unwinder. Newer versions use Bionic directly.
    Keep native library extraction enabled and preserve the rest of the
    Proton tree, including both Windows architectures and the NLS tables.
 4. Call `EmbeddedRuntime.prepare` on a worker thread. Its callback receives the percentage of

@@ -2,6 +2,7 @@ package com.winlator.cmod.xenvironment.components;
 
 import android.app.Service;
 import android.content.Context;
+import android.os.Build;
 import android.content.SharedPreferences;
 import android.net.ConnectivityManager;
 import com.winlator.cmod.xenvironment.EnvironmentComponent;
@@ -136,6 +137,8 @@ public final class BionicProgramLauncherComponent extends EnvironmentComponent {
         String kgslShimPath = libDir + "/libkgsl_turnip_shim.so";
         String sysvPath = imageFs.getLibDir() + "/libandroid-sysvshm.so";
         String ld_preload = (new File(sysvPath).exists() ? sysvPath + ":" : "") + libDir + "/libevshim.so";
+        if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q)
+            ld_preload += ":" + libDir + "/libandroid10.so";
         envVars.put("EVSHIM_GAMEPAD_DIR", padDir.getPath());
 
         // Confirmed a no-op no matter what (tries the real ioctl first), but scope it to

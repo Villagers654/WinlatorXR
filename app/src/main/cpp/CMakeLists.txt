@@ -65,6 +65,24 @@ add_executable(wine_loader winlator/wine_loader.c)
 set_target_properties(wine_loader PROPERTIES OUTPUT_NAME libwine_loader.so ENABLE_EXPORTS TRUE)
 target_link_libraries(wine_loader PRIVATE dl)
 
+# The PC VR image ships API 30 builds of GIO, libffi and the FFmpeg
+# dependencies. Only the Android 10 Wine processes load this library.
+if(ANDROID_PLATFORM_LEVEL EQUAL 29 OR CMAKE_SYSTEM_VERSION EQUAL 29)
+    # The NDK builds its unwinder for private linkage. Expose just the entry
+    # point that newer Android releases export from libc.
+    execute_process(COMMAND "${CMAKE_C_COMPILER}" --target=${CMAKE_C_COMPILER_TARGET}
+                    -print-file-name=libunwind.a OUTPUT_VARIABLE ndk_unwind
+                    OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+    set(compat_unwind "${CMAKE_CURRENT_BINARY_DIR}/libcompat_unwind.a")
+    add_custom_command(OUTPUT "${compat_unwind}"
+        COMMAND "${CMAKE_OBJCOPY}" --set-symbol-visibility=_Unwind_Resume=default
+                "${ndk_unwind}" "${compat_unwind}" DEPENDS "${ndk_unwind}" VERBATIM)
+    add_library(android10 SHARED winlator/android10.c "${compat_unwind}")
+    target_link_options(android10 PRIVATE -Wl,-u,_Unwind_Resume)
+    target_link_libraries(android10 PRIVATE "${compat_unwind}")
+    install(TARGETS android10 LIBRARY DESTINATION ${ANDROID_ABI} COMPONENT Runtime)
+endif()
+
 # Use one output directory, including for the tools consumed via
 # ApplicationInfo.nativeLibraryDir. Never write to the source checkout.
 install(TARGETS wine_loader winlator xr openxr_loader evshim kgsl_turnip_shim map_merge_shim
