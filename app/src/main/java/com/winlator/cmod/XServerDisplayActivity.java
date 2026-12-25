@@ -1199,9 +1199,9 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
         else
             startupSelection = String.valueOf(container.getStartupSelection());
 
-        if (!startupSelection.equals(container.getExtra("startupSelection"))) {
+        if (!startupSelection.equals(container.getExtra(WineUtils.SERVICE_PROFILE))) {
             WineUtils.changeServicesStatus(container, Byte.parseByte(startupSelection) != Container.STARTUP_SELECTION_NORMAL);
-            container.putExtra("startupSelection", startupSelection);
+            container.putExtra(WineUtils.SERVICE_PROFILE, startupSelection);
             container.saveData();
         }
     }
@@ -1238,7 +1238,7 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
             if (Byte.parseByte(startupSelection) == Container.STARTUP_SELECTION_AGGRESSIVE) {
 //                winHandler.killProcess("services.exe");
                 Log.d("XServerDisplayActivity", "Incorrect startup selection detected. Reverting to essential startup selection");
-                container.putExtra("startupSelection", String.valueOf(Container.STARTUP_SELECTION_ESSENTIAL));
+                container.putExtra(WineUtils.SERVICE_PROFILE, String.valueOf(Container.STARTUP_SELECTION_ESSENTIAL));
                 container.saveData();
             }
             // Merge in container’s environment variables

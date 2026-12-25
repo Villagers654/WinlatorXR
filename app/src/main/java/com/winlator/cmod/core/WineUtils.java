@@ -13,6 +13,7 @@ import org.json.JSONObject;
 
 import java.io.File;
 import java.util.ArrayList;
+import java.util.Locale;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
@@ -184,17 +185,23 @@ public abstract class WineUtils {
         }
     }
 
+    // Earlier profiles cached the selection without following CurrentControlSet.
+    public static final String SERVICE_PROFILE = "serviceProfile";
+
     public static void changeServicesStatus(Container container, boolean onlyEssential) {
-        final String[] services = {"BITS:3", "Eventlog:2", "HTTP:3", "LanmanServer:3", "NDIS:2", "PlugPlay:2", "RpcSs:3", "scardsvr:3", "Schedule:3", "Spooler:3", "StiSvc:3", "TermService:3", "winebus:3", "winehid:3", "Winmgmt:3", "wuauserv:3"};
         File systemRegFile = new File(container.getRootDir(), ".wine/system.reg");
-
-        try (WineRegistryEditor registryEditor = new WineRegistryEditor(systemRegFile)) {
-            registryEditor.setCreateKeyIfNotExist(false);
-
-            for (String service : services) {
-                String name = service.substring(0, service.indexOf(":"));
-                int value = onlyEssential ? 4 : Character.getNumericValue(service.charAt(service.length()-1));
-                registryEditor.setDwordValue("System\\CurrentControlSet\\Services\\"+name, "Start", value);
+        try (WineRegistryEditor editor = new WineRegistryEditor(systemRegFile)) {
+            editor.setCreateKeyIfNotExist(false);
+            // Wine stores CurrentControlSet as a registry link. The offline
+            // editor needs the real section selected by System\\Select.
+            Integer current = editor.getDwordValue("System\\Select", "Current");
+            String controlSet = current != null && current > 0
+                    ? String.format(Locale.ROOT, "ControlSet%03d", current) : "CurrentControlSet";
+            String services = "System\\" + controlSet + "\\Services\\";
+            // Defer optional automatic services until requested. Leave manual
+            // services such as RPC and controller drivers available to games.
+            for (String name : new String[]{"Eventlog", "NDIS", "PlugPlay"}) {
+                editor.setDwordValue(services + name, "Start", onlyEssential ? 3 : 2);
             }
         }
     }

@@ -157,7 +157,6 @@ public final class EmbeddedRuntime {
         }
     }
 
-    // Android 10+ restricts executing programs in writable app data. Make
     // Prepare the shared prefix on the host worker, before starting the XR
     // session. Per-game overrides still belong to XServerDisplayActivity.
     private static void prepareRegistry(Context app, ImageFs image, Container container, Setup setup)
@@ -197,17 +196,18 @@ public final class EmbeddedRuntime {
             container.putExtra("desktopTheme", theme);
             changed = true;
         }
-        if (container.getExtra("startupSelection").isEmpty()) {
+        if (container.getExtra(WineUtils.SERVICE_PROFILE).isEmpty()) {
             setup.check();
             byte startup = container.getStartupSelection();
             WineUtils.changeServicesStatus(container, startup != Container.STARTUP_SELECTION_NORMAL);
-            container.putExtra("startupSelection", String.valueOf(startup));
+            container.putExtra(WineUtils.SERVICE_PROFILE, String.valueOf(startup));
             changed = true;
         }
         if (changed) container.saveData();
     }
 
-    // Wine's conventional paths point at the copies installed with the APK.
+    // Android 10+ restricts execution in writable app data. Link Wine's
+    // conventional paths to the programs installed with the APK.
     // An app update can change nativeLibraryDir without touching the prefix.
     private static void linkPrograms(Context app, File proton) throws IOException {
         Path lib = new File(app.getApplicationInfo().nativeLibraryDir).toPath();
