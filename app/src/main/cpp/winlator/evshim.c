@@ -213,10 +213,30 @@ static inline int is_event_node(const char *p)
 typedef int (*open_f)(const char *, int, ...);
 static open_f real_open;
 
+// Android installs wineserver outside Proton's bin directory. Supply the
+// case table where Wine expects it. The XDG fallback in the bundled Proton
+// otherwise releases the previous lookup path twice.
+static int open_case_table(const char *share)
+{
+    char table[PATH_MAX];
+    int size = snprintf(table, sizeof table, "%s/wine/nls/l_intl.nls", share);
+    if (size < 0 || (size_t)size >= sizeof table) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    return real_open(table, O_RDONLY);
+}
+
 static int open_common(const char *path, int flags, va_list ap)
 {
     if (is_event_node(path)) { errno = ENOENT; return -1; }
     if (!real_open) real_open = (open_f)dlsym(RTLD_NEXT, "open");
+
+    if (flags == O_RDONLY && path && !strcmp(path, "/usr/share/wine/nls/l_intl.nls")) {
+        const char *share = getenv("XDG_DATA_DIRS");
+        if (share && *share == '/' && !strchr(share, ':')) return open_case_table(share);
+    }
+
     mode_t mode = 0;
     if (flags & O_CREAT) mode = va_arg(ap, mode_t);
     return real_open(path, flags, mode);
