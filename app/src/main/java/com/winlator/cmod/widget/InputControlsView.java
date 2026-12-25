@@ -28,7 +28,6 @@ import android.widget.FrameLayout;
 
 import androidx.preference.PreferenceManager;
 
-import com.winlator.cmod.R;
 import com.winlator.cmod.inputcontrols.Binding;
 import com.winlator.cmod.inputcontrols.ControlElement;
 import com.winlator.cmod.inputcontrols.ControlsProfile;
@@ -97,7 +96,7 @@ public class InputControlsView extends View {
         setFocusableInTouchMode(true);
         requestFocus(); // Add this line to request focus
         setBackgroundColor(0x00000000);
-        setPointerIcon(PointerIcon.load(getResources(), R.drawable.hidden_pointer_arrow));
+        setPointerIcon(PointerIcon.getSystemIcon(context, PointerIcon.TYPE_NULL));
         setLayoutParams(new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         preferences = PreferenceManager.getDefaultSharedPreferences(this.getContext());
     }
@@ -112,7 +111,7 @@ public class InputControlsView extends View {
         setFocusableInTouchMode(true);
         requestFocus(); // Add this line to request focus
         setBackgroundColor(0x00000000);
-        setPointerIcon(PointerIcon.load(getResources(), R.drawable.hidden_pointer_arrow));
+        setPointerIcon(PointerIcon.getSystemIcon(context, PointerIcon.TYPE_NULL));
         setLayoutParams(new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         preferences = PreferenceManager.getDefaultSharedPreferences(this.getContext());
     }
@@ -124,7 +123,7 @@ public class InputControlsView extends View {
         setFocusableInTouchMode(true);
         requestFocus(); // Add this line to request focus
         setBackgroundColor(0x00000000);
-        setPointerIcon(PointerIcon.load(getResources(), R.drawable.hidden_pointer_arrow));
+        setPointerIcon(PointerIcon.getSystemIcon(context, PointerIcon.TYPE_NULL));
 
         // If focusOnStick is true, adjust the layout params to match the stick element size
         if (focusOnStick) {
