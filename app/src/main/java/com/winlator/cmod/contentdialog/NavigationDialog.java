@@ -21,7 +21,6 @@ import android.widget.TextView;
 
 import androidx.annotation.NonNull;
 
-import com.google.android.material.navigation.NavigationView;
 import com.winlator.cmod.R;
 import com.winlator.cmod.XServerDisplayActivity;
 import com.winlator.cmod.core.SessionSettings;
@@ -76,8 +75,7 @@ public class NavigationDialog extends ContentDialog {
         GridLayout grid = findViewById(R.id.main_menu_grid);
         grid.setColumnCount(4);
 
-        NavigationView navigation = context.findViewById(R.id.NavigationView);
-        Menu menu = navigation.getMenu();
+        Menu menu = context.getSessionMenu();
         for (int i = 0; i < menu.size(); i++) {
             MenuItem item = menu.getItem(i);
             if (!item.isVisible()) {

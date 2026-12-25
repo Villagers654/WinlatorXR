@@ -81,7 +81,6 @@ import com.winlator.cmod.core.SessionSettings;
 import com.winlator.cmod.core.StringUtils;
 import com.winlator.cmod.core.WineInfo;
 import com.winlator.cmod.core.WineRegistryEditor;
-import com.winlator.cmod.core.WineThemeManager;
 import com.winlator.cmod.core.WineUtils;
 import com.winlator.cmod.fexcore.FEXCoreManager;
 import com.winlator.cmod.inputcontrols.ControllerManager;
@@ -303,18 +302,6 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
             navigationView.setBackgroundResource(R.color.content_dialog_background_dark);
         }
 
-        Menu menu = navigationView.getMenu();
-        if (XrActivity.isEnabled(this)) {
-            menu.findItem(R.id.main_menu_input_controls).setVisible(false);
-            menu.findItem(R.id.main_menu_magnifier).setVisible(false);
-            menu.findItem(R.id.main_menu_pip_mode).setVisible(false);
-            menu.findItem(R.id.main_menu_relative_mouse).setVisible(false);
-            menu.findItem(R.id.main_menu_touchpad_help).setVisible(false);
-        } else {
-            menu.findItem(R.id.main_menu_xr).setVisible(false);
-        }
-        menu.findItem(R.id.main_menu_toggle_fullscreen).setVisible(false);
-
         navigationView.setNavigationItemSelectedListener(this);
         navigationView.setPointerIcon(PointerIcon.getSystemIcon(this, PointerIcon.TYPE_ARROW));
         navigationView.setOnFocusChangeListener((v, hasFocus) -> navigationFocused = hasFocus);
@@ -323,10 +310,6 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
         expInput   = preferences.getBoolean(PREF_EXP_INPUT,   false);
         expDisplay = preferences.getBoolean(PREF_EXP_DISPLAY, false);
         expSystem  = preferences.getBoolean(PREF_EXP_SYSTEM,  false);
-
-        //applyGroup(menu, R.id.group_input,   R.id.header_input,   expInput);
-        //applyGroup(menu, R.id.group_display, R.id.header_display, expDisplay);
-        //applyGroup(menu, R.id.group_system,  R.id.header_system,  expSystem);
 
         // tune RV
         RecyclerView rv = navRecycler();
@@ -735,6 +718,25 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
         }
     }
 
+    // Loading both menus decodes and scales their icons on the UI thread.
+    // Only do this when the player opens the corresponding menu.
+    public Menu getSessionMenu() {
+        Menu menu = navigationView.getMenu();
+        if (menu.size() != 0) return menu;
+        navigationView.inflateMenu(R.menu.xserver_menu);
+        if (XrActivity.isEnabled(this)) {
+            menu.findItem(R.id.main_menu_input_controls).setVisible(false);
+            menu.findItem(R.id.main_menu_magnifier).setVisible(false);
+            menu.findItem(R.id.main_menu_pip_mode).setVisible(false);
+            menu.findItem(R.id.main_menu_relative_mouse).setVisible(false);
+            menu.findItem(R.id.main_menu_touchpad_help).setVisible(false);
+        } else {
+            menu.findItem(R.id.main_menu_xr).setVisible(false);
+        }
+        menu.findItem(R.id.main_menu_toggle_fullscreen).setVisible(false);
+        return menu;
+    }
+
     @Override
     public void onBackPressed() {
         if (environment != null) {
@@ -1091,7 +1093,9 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
                 return true;
 
             case R.id.main_menu_advanced:
-                Menu advancedMenu = ((NavigationView)findViewById(R.id.NavigationAdvanced)).getMenu();
+                NavigationView advanced = findViewById(R.id.NavigationAdvanced);
+                Menu advancedMenu = advanced.getMenu();
+                if (advancedMenu.size() == 0) advanced.inflateMenu(R.menu.xserver_adv_menu);
                 advancedMenu.findItem(R.id.main_menu_logs).setVisible(enableLogs);
                 advancedMenu.findItem(R.id.main_menu_logs).setEnabled(enableLogs);
                 advancedMenu.findItem(R.id.main_menu_camera).setVisible(XrActivity.isVR);
@@ -1188,36 +1192,6 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
     }
 
     private void setupWineSystemFiles() {
-        String appVersion = String.valueOf(AppUtils.getVersionCode(this));
-        String imgVersion = String.valueOf(imageFs.getVersion());
-        boolean containerDataChanged = false;
-
-        if (!container.getExtra("appVersion").equals(appVersion) || !container.getExtra("imgVersion").equals(imgVersion)) {
-            applyGeneralPatches(container);
-            container.putExtra("appVersion", appVersion);
-            container.putExtra("imgVersion", imgVersion);
-            containerDataChanged = true;
-        }
-
-        String wincomponents = container.getWinComponents();
-        if (!wincomponents.equals(container.getExtra("wincomponents"))) {
-            // Only Wine's built-in components are present in the headset profile.
-            File registry = new File(container.getRootDir(), ".wine/system.reg");
-            for (String[] component : new KeyValueSet(wincomponents)) {
-                WineUtils.overrideWinComponentDlls(this, container, component[0], false);
-                WineUtils.setWinComponentRegistryKeys(registry, component[0], false, this);
-            }
-            container.putExtra("wincomponents", wincomponents);
-            containerDataChanged = true;
-        }
-
-        String desktopTheme = container.getDesktopTheme();
-        if (!(desktopTheme+","+xServer.screenInfo).equals(container.getExtra("desktopTheme"))) {
-            WineThemeManager.apply(this, new WineThemeManager.ThemeInfo(desktopTheme), xServer.screenInfo);
-            container.putExtra("desktopTheme", desktopTheme+","+xServer.screenInfo);
-            containerDataChanged = true;
-        }
-
         PcvrRuntime.configure(container, shortcut);
 
         if (shortcut != null)
@@ -1228,10 +1202,8 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
         if (!startupSelection.equals(container.getExtra("startupSelection"))) {
             WineUtils.changeServicesStatus(container, Byte.parseByte(startupSelection) != Container.STARTUP_SELECTION_NORMAL);
             container.putExtra("startupSelection", startupSelection);
-            containerDataChanged = true;
+            container.saveData();
         }
-
-        if (containerDataChanged) container.saveData();
     }
 
     private void setupXEnvironment() throws PackageManager.NameNotFoundException {
@@ -1421,7 +1393,10 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
         touchpadView.setTouchscreenMouseDisabled(isMouseDisabled);
         touchpadView.setSensitivity(globalCursorSpeed);
         touchpadView.setFourFingersTapCallback(() -> {
-            if (!drawerLayout.isDrawerOpen(GravityCompat.START)) drawerLayout.openDrawer(GravityCompat.START);
+            if (!drawerLayout.isDrawerOpen(GravityCompat.START)) {
+                getSessionMenu();
+                drawerLayout.openDrawer(GravityCompat.START);
+            }
         });
         rootView.addView(touchpadView);
 
@@ -1960,12 +1935,6 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
             container.putExtra("audioDriver", audioDriver);
             container.saveData();
         }
-    }
-
-    private void applyGeneralPatches(Container container) {
-        WineUtils.applySystemTweaks(this, wineInfo);
-        container.putExtra("graphicsDriver", null);
-        container.putExtra("desktopTheme", null);
     }
 
     private void changeFrameRatingVisibility(Window window, Property property) {

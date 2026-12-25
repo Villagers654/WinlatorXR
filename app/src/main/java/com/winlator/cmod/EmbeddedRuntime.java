@@ -15,7 +15,10 @@ import com.winlator.cmod.contents.ContentsManager;
 import com.winlator.cmod.core.AppUtils;
 import com.winlator.cmod.core.DefaultVersion;
 import com.winlator.cmod.core.FileUtils;
+import com.winlator.cmod.core.KeyValueSet;
 import com.winlator.cmod.core.TarCompressorUtils;
+import com.winlator.cmod.core.WineThemeManager;
+import com.winlator.cmod.core.WineUtils;
 import com.winlator.cmod.xenvironment.ImageFs;
 import com.winlator.cmod.xenvironment.ImageFsInstaller;
 import com.winlator.xr.utils.PcvrRuntime;
@@ -146,6 +149,7 @@ public final class EmbeddedRuntime {
             linkLibraries(xr, new File(drive, "oxrwxr"), "openxr_wxr.dll", "openxr_wxr32.dll");
             linkLibraries(vr, new File(drive, "OpenComposite/Runtime/bin"), "vrclient.dll", "vrclient_x64.dll");
             PcvrRuntime.prepare(app, drive);
+            prepareRegistry(app, image, container, setup);
             setup.check();
             return drive;
         } catch (JSONException | RuntimeException | LinkageError failure) {
@@ -154,6 +158,55 @@ public final class EmbeddedRuntime {
     }
 
     // Android 10+ restricts executing programs in writable app data. Make
+    // Prepare the shared prefix on the host worker, before starting the XR
+    // session. Per-game overrides still belong to XServerDisplayActivity.
+    private static void prepareRegistry(Context app, ImageFs image, Container container, Setup setup)
+            throws IOException {
+        String appVersion = String.valueOf(AppUtils.getVersionCode(app));
+        String imgVersion = String.valueOf(image.getVersion());
+        boolean update = !appVersion.equals(container.getExtra("appVersion"))
+                || !imgVersion.equals(container.getExtra("imgVersion"));
+        boolean changed = false;
+        setup.check();
+        if (update) {
+            WineUtils.applySystemTweaks(app);
+            container.putExtra("graphicsDriver", null);
+            container.putExtra("appVersion", appVersion);
+            container.putExtra("imgVersion", imgVersion);
+            changed = true;
+        }
+
+        String components = container.getWinComponents();
+        if (!components.equals(container.getExtra("wincomponents"))) {
+            File registry = new File(container.getRootDir(), ".wine/system.reg");
+            for (String[] component : new KeyValueSet(components)) {
+                setup.check();
+                // Only built-in Wine components ship in the headset profile.
+                WineUtils.overrideWinComponentDlls(app, container, component[0], false);
+                WineUtils.setWinComponentRegistryKeys(registry, component[0], false, app);
+            }
+            container.putExtra("wincomponents", components);
+            changed = true;
+        }
+
+        String theme = WineThemeManager.DEFAULT_DESKTOP_THEME;
+        if (update || !theme.equals(container.getExtra("desktopTheme"))) {
+            setup.check();
+            WineThemeManager.apply(app);
+            container.setDesktopTheme(theme);
+            container.putExtra("desktopTheme", theme);
+            changed = true;
+        }
+        if (container.getExtra("startupSelection").isEmpty()) {
+            setup.check();
+            byte startup = container.getStartupSelection();
+            WineUtils.changeServicesStatus(container, startup != Container.STARTUP_SELECTION_NORMAL);
+            container.putExtra("startupSelection", String.valueOf(startup));
+            changed = true;
+        }
+        if (changed) container.saveData();
+    }
+
     // Wine's conventional paths point at the copies installed with the APK.
     // An app update can change nativeLibraryDir without touching the prefix.
     private static void linkPrograms(Context app, File proton) throws IOException {
