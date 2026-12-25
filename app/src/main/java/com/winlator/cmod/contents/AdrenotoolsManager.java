@@ -15,6 +15,7 @@ import org.json.JSONObject;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 
@@ -34,9 +35,10 @@ public final class AdrenotoolsManager {
         try {
             if (!metadata.isFile()) {
                 if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("Cannot create driver folder");
-                if (!TarCompressorUtils.extract(TarCompressorUtils.Type.ZSTD, mContext,
-                        "graphics_driver/" + id + ".tzst", dir))
-                    throw new IOException("Cannot extract the Vulkan driver");
+                try (InputStream source = mContext.getAssets().open("graphics_driver/" + id + ".txz")) {
+                    if (!TarCompressorUtils.extract(source, dir))
+                        throw new IOException("Cannot extract the Vulkan driver");
+                }
             }
             String library = new JSONObject(FileUtils.readString(metadata)).getString("libraryName");
             if (library.contains("/") || !new File(dir, library).isFile())

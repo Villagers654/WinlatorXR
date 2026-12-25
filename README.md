@@ -12,7 +12,7 @@ launcher activity. The OpenXR activity runs in its own task and private
 `:vr_process` process so that closing Wine leaves the launcher running. Both
 processes have the same Android UID. Only launch trusted games.
 
-1. Check out the pinned OpenXR-SDK and SDL submodules. Build `app/src/main/cpp`
+1. Check out the pinned OpenXR-SDK, SDL and XZ Embedded submodules. Build `app/src/main/cpp`
    with Android NDK r30, CMake and Ninja, targeting `arm64-v8a` and API 29.
    Install the `Runtime` CMake component into a staging folder. SDL supplies
    headers only. The game environment supplies its own SDL shared library.
@@ -34,13 +34,15 @@ processes have the same Android UID. Only launch trusted games.
    Keep native library extraction enabled and preserve the rest of the
    Proton tree, including both Windows architectures and the NLS tables.
 4. Call `EmbeddedRuntime.prepare` on a worker thread. Its callback receives the percentage of
-   the bundled archives read and returns false to cancel. Package the signed
-   `runtime/imagefs.tzst` and the three `runtime/contents/` archives for
+   the bundled archives read and returns false to cancel. Provide each tar archive as a single XZ stream with CRC64 and a dictionary up to 64 MiB.
+   The decoder supports the ARM64 and x86 BCJ filters. The three content
+   packages retain their `.wcp` names. Package the signed
+   `runtime/imagefs.txz` and the three `runtime/contents/` archives for
    Proton 11 ARM64EC, OXRWXR and OpenComposite without ZIP recompression. Supply the prefix as
-   uncompressed `runtime/prefix.tzst` with only the C drive mapping. The initial setup
+   `runtime/prefix.txz` with only the C drive mapping. The initial setup
    shares unchanged Wine libraries through relative symbolic links, with
    a copy fallback on filesystems that cannot create them. Also store the
-   Windows launch helpers (`container_pattern_common.tzst`), PulseAudio,
+   Windows launch helpers (`container_pattern_common.txz`), PulseAudio,
    FEXCore, Vulkan wrapper, graphics libraries, DXVK and VKD3D archives
    without ZIP recompression. Setup installs and checks these before it
    returns the private C drive. Interrupted setup can be retried.

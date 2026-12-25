@@ -128,7 +128,7 @@ public class ContentsManager {
         cleanTmpDir(context);
         File stage = getTmpDir(context);
         try {
-            if (!TarCompressorUtils.extract(TarCompressorUtils.Type.ZSTD, source, stage))
+            if (!TarCompressorUtils.extract(source, stage))
                 throw new IOException("Could not unpack " + expected + ". Check free space.");
             File metadata = new File(stage, PROFILE_NAME);
             ContentProfile profile = metadata.isFile() ? readProfile(metadata) : null;

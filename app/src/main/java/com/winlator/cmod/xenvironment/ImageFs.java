@@ -17,7 +17,6 @@ public class ImageFs {
     public static final String CACHE_PATH = HOME_PATH+"/.cache";
     public static final String CONFIG_PATH = HOME_PATH+"/.config";
     public static final String WINEPREFIX = HOME_PATH+"/.wine";
-    // Bump when graphics_driver/extra_libs.tzst changes, so it is extracted again.
     private final File rootDir;
     public String winePath;
     public String home_path;

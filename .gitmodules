@@ -4,3 +4,6 @@
 [submodule "app/src/main/cpp/sdl2"]
 	path = app/src/main/cpp/sdl2
 	url = https://github.com/libsdl-org/SDL.git
+[submodule "app/src/main/cpp/xz-embedded"]
+	path = app/src/main/cpp/xz-embedded
+	url = https://github.com/tukaani-project/xz-embedded.git

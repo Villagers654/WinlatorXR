@@ -46,18 +46,18 @@ import java.util.zip.ZipFile;
 /** One private Proton prefix. All executable assets come from the signed application. */
 public final class EmbeddedRuntime {
     private static final String PROTON = "Proton-11.0-2-arm64ec-7";
-    private static final String IMAGE = "runtime/imagefs.tzst";
+    private static final String IMAGE = "runtime/imagefs.txz";
     private static final String OXR = "runtime/contents/OXRWXR_v41.wcp";
     private static final String COMPOSITE = "runtime/contents/OpenComposite_v25.wcp";
     private static final String WINE = "runtime/contents/proton-11.0-2-arm64ec-wxr-vr.wcp";
-    private static final String PREFIX = "runtime/prefix.tzst";
-    private static final String FEX = "fexcore/fexcore-" + DefaultVersion.PROTON11_FEXCORE + ".tzst";
-    private static final String COMMON = "container_pattern_common.tzst";
-    private static final String AUDIO = "pulseaudio.tzst";
-    private static final String WRAPPER = "graphics_driver/" + DefaultVersion.PROTON11_GRAPHICS_DRIVER + ".tzst";
-    private static final String GRAPHICS = "graphics_driver/extra_libs.tzst";
-    private static final String DXVK = "dxwrapper/dxvk-" + DefaultVersion.PROTON11_DXVK + ".tzst";
-    private static final String VKD3D = "dxwrapper/vkd3d-" + DefaultVersion.PROTON11_VKD3D + ".tzst";
+    private static final String PREFIX = "runtime/prefix.txz";
+    private static final String FEX = "fexcore/fexcore-" + DefaultVersion.PROTON11_FEXCORE + ".txz";
+    private static final String COMMON = "container_pattern_common.txz";
+    private static final String AUDIO = "pulseaudio.txz";
+    private static final String WRAPPER = "graphics_driver/" + DefaultVersion.PROTON11_GRAPHICS_DRIVER + ".txz";
+    private static final String GRAPHICS = "graphics_driver/extra_libs.txz";
+    private static final String DXVK = "dxwrapper/dxvk-" + DefaultVersion.PROTON11_DXVK + ".txz";
+    private static final String VKD3D = "dxwrapper/vkd3d-" + DefaultVersion.PROTON11_VKD3D + ".txz";
     private static final String[] PROFILE = {FEX, COMMON, AUDIO, WRAPPER, GRAPHICS, DXVK, VKD3D};
 
     /** Optional status text in the language chosen in the host app. */
@@ -346,7 +346,7 @@ public final class EmbeddedRuntime {
 
         void unpack(String name, File destination, String label) throws IOException {
             try (InputStream source = open(name)) {
-                if (!TarCompressorUtils.extract(TarCompressorUtils.Type.ZSTD, source, destination))
+                if (!TarCompressorUtils.extract(source, destination))
                     throw new IOException("Could not unpack " + label + ". Check free space and try again.");
             }
         }
@@ -386,7 +386,7 @@ public final class EmbeddedRuntime {
         if (stage.exists() && !FileUtils.delete(stage)) throw new IOException("Cannot clear incomplete runtime.");
         Files.createDirectory(stage.toPath());
         try (InputStream input = setup.open(IMAGE)) {
-            if (!TarCompressorUtils.extract(TarCompressorUtils.Type.ZSTD, input, stage))
+            if (!TarCompressorUtils.extract(input, stage))
                 throw new IOException("Could not unpack the headset runtime. Check free space.");
             ImageFs next = ImageFs.find(stage);
             next.createImgVersionFile(ImageFsInstaller.LATEST_VERSION);

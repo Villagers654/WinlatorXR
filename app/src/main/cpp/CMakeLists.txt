@@ -7,6 +7,20 @@ set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -O2 -Wno-unused-function -Wimplicit-function
 add_subdirectory(OpenXR-SDK)
 add_subdirectory(patchelf)
 
+# Only signed, single-stream XZ assets. Decode on first launch without
+# another shared library or a Java-side LZMA dictionary.
+set(xz_src xz-embedded/linux/lib/xz)
+add_library(runtime_xz STATIC
+        ${xz_src}/xz_crc32.c
+        ${xz_src}/xz_crc64.c
+        ${xz_src}/xz_dec_stream.c
+        ${xz_src}/xz_dec_lzma2.c
+        ${xz_src}/xz_dec_bcj.c
+)
+set_target_properties(runtime_xz PROPERTIES C_VISIBILITY_PRESET hidden POSITION_INDEPENDENT_CODE ON)
+target_include_directories(runtime_xz PUBLIC xz-embedded/userspace xz-embedded/linux/include/linux)
+target_compile_definitions(runtime_xz PUBLIC XZ_DEC_DYNALLOC XZ_USE_CRC64 XZ_DEC_ARM64 XZ_DEC_X86)
+
 # Add Winlator shared library
 add_library(winlator SHARED
         winlator/drawable.c
@@ -15,9 +29,11 @@ add_library(winlator SHARED
         winlator/xconnector_epoll.c
         winlator/alsa_client.c
         winlator/vulkan.cpp
+        winlator/xz_stream.c
 )
 
 target_link_libraries(winlator
+        runtime_xz
         log
         android
         jnigraphics

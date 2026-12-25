@@ -67,7 +67,7 @@ public final class ContainerManager {
             next.setRootDir(stage);
             next.loadData(data);
             next.setWineVersion(data.getString("wineVersion"));
-            if (!TarCompressorUtils.extract(TarCompressorUtils.Type.ZSTD, prefix, stage))
+            if (!TarCompressorUtils.extract(prefix, stage))
                 throw new IOException("Could not unpack the PC VR prefix. Check free space.");
             File windows = new File(stage, ".wine/drive_c/windows");
             installLibraries(proton, "aarch64-windows", new File(windows, "system32"), keepGoing);
@@ -104,7 +104,7 @@ public final class ContainerManager {
     public static void restoreSetupFiles(InputStream source, File proton, File drive) throws IOException {
         File system = new File(proton, "lib/wine/aarch64-windows");
         File wow = new File(proton, "lib/wine/i386-windows");
-        if (!TarCompressorUtils.extract(TarCompressorUtils.Type.ZSTD, source, proton, (file, size) ->
+        if (!TarCompressorUtils.extract(source, proton, (file, size) ->
                 (system.equals(file.getParentFile()) || wow.equals(file.getParentFile()))
                 && SETUP_FILES.contains(file.getName()) ? file : null))
             throw new IOException("Could not restore the Windows setup files.");
