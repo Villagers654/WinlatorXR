@@ -6,27 +6,22 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
-import java.io.BufferedReader;
-import java.io.BufferedWriter;
 import java.io.Closeable;
 import java.io.File;
 import java.io.FileReader;
 import java.io.FileWriter;
 import java.io.IOException;
 import java.io.UncheckedIOException;
-import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Iterator;
 import java.util.Locale;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public class WineRegistryEditor implements Closeable {
     private final File file;
-    private File source;
-    private boolean failed;
-    private boolean modified = false;
+    private final StringBuilder text;
+    private boolean modified;
     private boolean createKeyIfNotExist = true;
-    private int lastParentKeyPosition = 0;
-    private String lastParentKey = "";
 
     public static class Location {
         public final int offset;
@@ -46,24 +41,17 @@ public class WineRegistryEditor implements Closeable {
 
     public WineRegistryEditor(File file) {
         this.file = file;
-        // Reads never need a duplicate of the registry. Each edit below already
-        // writes a complete replacement in the same directory.
-        try {
-            source = file.exists() ? file : File.createTempFile("reg-", ".tmp", file.getParentFile());
+        // A launch sets several values in the same multi-megabyte registry.
+        // Keep one working copy and publish it only after all edits succeed.
+        text = new StringBuilder((int) Math.min(file.length(), 4 * 1024 * 1024) + 4096);
+        if (!file.exists()) return;
+        try (FileReader reader = new FileReader(file)) {
+            char[] buffer = new char[StreamUtils.BUFFER_SIZE];
+            int n;
+            while ((n = reader.read(buffer)) != -1) text.append(buffer, 0, n);
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
-    }
-
-    private void stage(File next) {
-        if (source != file) source.delete();
-        source = next;
-        modified = true;
-    }
-
-    private UncheckedIOException abort(IOException e) {
-        failed = true;
-        return new UncheckedIOException(e);
     }
 
     private static String escape(String str) {
@@ -74,78 +62,40 @@ public class WineRegistryEditor implements Closeable {
         return str.replace("\\\"", "\"").replace("\\\\", "\\");
     }
 
-    private static boolean lineHasName(String line) {
-        int index;
-        return (index = line.indexOf('"')) != -1 &&
-                (index = line.indexOf('"', index)) != -1 &&
-                (index = line.indexOf('=', index)) != -1;
-    }
-
     @Override
     public void close() {
-        if (source == file) return;
-        File pending = source;
-        source = file;
-        if (failed || !modified) {
-            pending.delete();
-        } else if (!pending.renameTo(file)) {
-            pending.delete();
-            throw new UncheckedIOException(new IOException("Cannot update " + file.getName()));
+        if (!modified) return;
+        modified = false;
+        File pending = null;
+        try {
+            pending = File.createTempFile("reg-", ".tmp", file.getAbsoluteFile().getParentFile());
+            try (FileWriter writer = new FileWriter(pending)) {
+                char[] buffer = new char[StreamUtils.BUFFER_SIZE];
+                for (int i = 0; i < text.length(); i += buffer.length) {
+                    int n = Math.min(buffer.length, text.length() - i);
+                    text.getChars(i, i + n, buffer, 0);
+                    writer.write(buffer, 0, n);
+                }
+            }
+            if (!pending.renameTo(file)) throw new IOException("Cannot update " + file.getName());
+        } catch (IOException e) {
+            if (pending != null) pending.delete();
+            throw new UncheckedIOException(e);
         }
-    }
-
-    private void resetLastParentKeyPositionIfNeed(String newKey) {
-        int lastIndex = newKey.lastIndexOf("\\");
-        if (lastIndex == -1) {
-            lastParentKeyPosition = 0;
-            lastParentKey = "";
-            return;
-        }
-
-        String parentKey = newKey.substring(0, lastIndex);
-        if (!parentKey.equals(lastParentKey)) lastParentKeyPosition = 0;
-        lastParentKey = parentKey;
     }
 
     public void setCreateKeyIfNotExist(boolean createKeyIfNotExist) {
         this.createKeyIfNotExist = createKeyIfNotExist;
     }
 
-    private Location createKey(String key) {
-        lastParentKeyPosition = 0;
-        Location location = getParentKeyLocation(key);
-        int offset = 0;
-        int totalLength = 0;
-
-        char[] buffer = new char[StreamUtils.BUFFER_SIZE];
-        File tempFile = FileUtils.createTempFile(file.getParentFile(), FileUtils.getBasename(file.getPath()));
-
-        try (BufferedReader reader = new BufferedReader(new FileReader(source), StreamUtils.BUFFER_SIZE);
-             BufferedWriter writer = new BufferedWriter(new FileWriter(tempFile), StreamUtils.BUFFER_SIZE)) {
-
-            int length;
-            for (int i = 0, end = location != null ? location.end + 1 : (int) source.length(); i < end; i += length) {
-                length = Math.min(buffer.length, end - i);
-                reader.read(buffer, 0, length);
-                writer.write(buffer, 0, length);
-                totalLength += length;
-            }
-
-            offset = totalLength;
-            long ticks1601To1970 = 86400L * (369 * 365 + 89) * 10000000;
-            long currentTime = System.currentTimeMillis() + ticks1601To1970;
-            String content = "\n[" + escape(key) + "] " + ((currentTime - ticks1601To1970) / 1000) +
-                    String.format(Locale.ENGLISH, "\n#time=%x%08x", currentTime >> 32, (int) currentTime) + "\n";
-            writer.write(content);
-            totalLength += content.length() - 1;
-
-            while ((length = reader.read(buffer)) != -1) writer.write(buffer, 0, length);
-        } catch (IOException e) {
-            tempFile.delete();
-            throw abort(e);
-        }
-        stage(tempFile);
-        return new Location(offset, totalLength, totalLength);
+    private void createKey(String key, String name, String value) {
+        long now = System.currentTimeMillis();
+        long fileTime = (now + 11644473600000L) * 10000L;
+        if (text.length() > 0 && text.charAt(text.length() - 1) != '\n') text.append('\n');
+        text.append("\n[").append(escape(key)).append("] ").append(now / 1000)
+                .append("\n#time=").append(Long.toHexString(fileTime)).append('\n')
+                .append(name).append(value).append('\n');
+        modified = true;
     }
 
     public String getStringValue(String key, String name) {
@@ -154,7 +104,8 @@ public class WineRegistryEditor implements Closeable {
 
     public String getStringValue(String key, String name, String fallback) {
         String value = getRawValue(key, name);
-        return value != null ? value.substring(1, value.length() - 1) : fallback;
+        return value != null && value.length() >= 2 && value.startsWith("\"") && value.endsWith("\"")
+                ? value.substring(1, value.length() - 1) : fallback;
     }
 
     public void setStringValue(String key, String name, String value) {
@@ -167,15 +118,20 @@ public class WineRegistryEditor implements Closeable {
 
     public Integer getDwordValue(String key, String name, Integer fallback) {
         String value = getRawValue(key, name);
-        return value != null ? Integer.decode("0x" + value.substring(6)) : fallback;
+        if (value == null || !value.startsWith("dword:")) return fallback;
+        try {
+            return Integer.parseUnsignedInt(value.substring(6), 16);
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
     }
 
     public void setDwordValue(String key, String name, int value) {
-        setRawValue(key, name, "dword:" + String.format("%08x", value));
+        setRawValue(key, name, "dword:" + String.format(Locale.ENGLISH, "%08x", value));
     }
 
     public void setHexValue(String key, String name, String value) {
-        int start = (int) Mathf.roundTo(name.length(), 2) + 7;
+        int start = (int) Mathf.roundTo(name == null ? 0 : name.length(), 2) + 7;
         StringBuilder lines = new StringBuilder();
         for (int i = 0, j = start; i < value.length(); i++) {
             if (i > 0 && (i % 2) == 0) lines.append(",");
@@ -195,71 +151,40 @@ public class WineRegistryEditor implements Closeable {
         setHexValue(key, name, data.toString());
     }
 
+    private static String valuePrefix(String name) {
+        return name == null ? "@=" : "\"" + escape(name) + "\"=";
+    }
+
     private String getRawValue(String key, String name) {
-        lastParentKeyPosition = 0;
-        Location keyLocation = getKeyLocation(key);
-        if (keyLocation == null) return null;
-
-        Location valueLocation = getValueLocation(keyLocation, name);
-        if (valueLocation == null) return null;
-        char[] buffer = new char[valueLocation.length()];
-
-        try (BufferedReader reader = new BufferedReader(new FileReader(source), StreamUtils.BUFFER_SIZE)) {
-            reader.skip(valueLocation.start);
-            return reader.read(buffer) == buffer.length ? unescape(new String(buffer)) : null;
-        } catch (IOException e) {
-            throw abort(e);
-        }
+        Location section = getKeyLocation(key, false);
+        if (section == null) return null;
+        Location value = getValueLocation(section, valuePrefix(name));
+        return value == null ? null : unescape(text.substring(value.start, value.end));
     }
 
     public void setRawValue(String key, String name, String value) {
-        resetLastParentKeyPositionIfNeed(key);
-
-        Location keyLocation = getKeyLocation(key);
-        if (keyLocation == null) {
-            if (createKeyIfNotExist) {
-                keyLocation = createKey(key);
-            } else return;
+        Location section = getKeyLocation(key, false);
+        String prefix = valuePrefix(name);
+        if (section == null) {
+            if (createKeyIfNotExist) createKey(key, prefix, value);
+            return;
         }
 
-        Location valueLocation = getValueLocation(keyLocation, name);
-        char[] buffer = new char[StreamUtils.BUFFER_SIZE];
-
-        File tempFile = FileUtils.createTempFile(file.getParentFile(), FileUtils.getBasename(file.getPath()));
-
-        try (BufferedReader reader = new BufferedReader(new FileReader(source), StreamUtils.BUFFER_SIZE);
-             BufferedWriter writer = new BufferedWriter(new FileWriter(tempFile), StreamUtils.BUFFER_SIZE)) {
-
-            int length;
-            for (int i = 0, end = valueLocation != null ? valueLocation.start : keyLocation.end; i < end; i += length) {
-                length = Math.min(buffer.length, end - i);
-                reader.read(buffer, 0, length);
-                writer.write(buffer, 0, length);
-            }
-
-            if (valueLocation == null) {
-                writer.write("\n" + (name != null ? "\"" + escape(name) + "\"" : "@") + "=" + value);
-            } else {
-                writer.write(value);
-                reader.skip(valueLocation.length());
-            }
-
-            while ((length = reader.read(buffer)) != -1) writer.write(buffer, 0, length);
-        } catch (IOException e) {
-            tempFile.delete();
-            throw abort(e);
+        Location previous = getValueLocation(section, prefix);
+        if (previous == null) {
+            text.insert(section.end, "\n" + prefix + value);
+        } else {
+            if (value.equals(text.substring(previous.start, previous.end))) return;
+            text.replace(previous.start, previous.end, value);
         }
-        stage(tempFile);
+        modified = true;
     }
 
     public void removeValue(String key, String name) {
-        lastParentKeyPosition = 0;
-        Location keyLocation = getKeyLocation(key);
-        if (keyLocation == null) return;
-
-        Location valueLocation = getValueLocation(keyLocation, name);
-        if (valueLocation == null) return;
-        removeRegion(valueLocation);
+        Location section = getKeyLocation(key, false);
+        if (section == null) return;
+        Location value = getValueLocation(section, valuePrefix(name));
+        if (value != null) removeRegion(value);
     }
 
     public boolean removeKey(String key) {
@@ -267,136 +192,62 @@ public class WineRegistryEditor implements Closeable {
     }
 
     public boolean removeKey(String key, boolean removeTree) {
-        lastParentKeyPosition = 0;
         boolean removed = false;
-        if (removeTree) {
-            Location location;
-            while ((location = getKeyLocation(key, true)) != null) {
-                if (removeRegion(location)) removed = true;
-            }
-        } else {
-            Location location = getKeyLocation(key, false);
-            if (location != null && removeRegion(location)) removed = true;
+        Location section;
+        while ((section = getKeyLocation(key, removeTree)) != null) {
+            removeRegion(section);
+            removed = true;
+            if (!removeTree) break;
         }
         return removed;
     }
 
-    private boolean removeRegion(Location location) {
-        char[] buffer = new char[StreamUtils.BUFFER_SIZE];
+    private void removeRegion(Location location) {
+        int end = Math.min(location.end + 1, text.length());
+        if (text.charAt(location.offset) == '[' && end < text.length() && text.charAt(end) == '\n') end++;
+        text.delete(location.offset, end);
+        modified = true;
+    }
 
-        File tempFile = FileUtils.createTempFile(file.getParentFile(), FileUtils.getBasename(file.getPath()));
+    private int lineEnd(int start) {
+        int end = text.indexOf("\n", start);
+        return end == -1 ? text.length() : end;
+    }
 
-        try (BufferedReader reader = new BufferedReader(new FileReader(source), StreamUtils.BUFFER_SIZE);
-             BufferedWriter writer = new BufferedWriter(new FileWriter(tempFile), StreamUtils.BUFFER_SIZE)) {
-
-            int length = 0;
-            for (int i = 0; i < location.offset; i += length) {
-                length = Math.min(buffer.length, location.offset - i);
-                reader.read(buffer, 0, length);
-                writer.write(buffer, 0, length);
+    private Location getKeyLocation(String key, boolean subtree) {
+        // Android's native literal matcher can skip directly to a header without
+        // allocating a String for every preceding line in system.reg.
+        String header = "[" + escape(key) + (subtree ? "" : "]");
+        Matcher match = Pattern.compile(header, Pattern.LITERAL).matcher(text);
+        while (match.find()) {
+            int offset = match.start();
+            if (offset > 0 && text.charAt(offset - 1) != '\n') continue;
+            if (subtree && !key.endsWith("\\")) {
+                if (match.end() == text.length()) continue;
+                char next = text.charAt(match.end());
+                if (next != ']' && next != '\\') continue;
             }
-
-            boolean skipLine = length > 1 && buffer[length - 1] == '\n';
-            reader.skip(location.end - location.offset + (skipLine ? 1 : 0));
-            while ((length = reader.read(buffer)) != -1) writer.write(buffer, 0, length);
-        } catch (IOException e) {
-            tempFile.delete();
-            throw abort(e);
+            int start = lineEnd(match.end());
+            int end = text.indexOf("\n[", start);
+            if (end == -1) end = text.length();
+            while (end > start && text.charAt(end - 1) == '\n') end--;
+            return new Location(offset, Math.min(start + 1, end), end);
         }
-        stage(tempFile);
-        return true;
-    }
-
-    private Location getKeyLocation(String key) {
-        return getKeyLocation(key, false);
-    }
-
-    private Location getKeyLocation(String key, boolean keyAsPrefix) {
-        try (BufferedReader reader = new BufferedReader(new FileReader(source), StreamUtils.BUFFER_SIZE)) {
-            int lastIndex = key.lastIndexOf("\\");
-            String parentKey = lastParentKeyPosition == 0 && lastIndex != -1 ? "[" + escape(key.substring(0, lastIndex)) : null;
-
-            if (lastParentKeyPosition > 0) reader.skip(lastParentKeyPosition);
-            key = "[" + escape(key) + (!keyAsPrefix ? "]" : "");
-            int totalLength = lastParentKeyPosition;
-            int start = -1;
-            int end = -1;
-            int emptyLines = 0;
-            int offset = 0;
-
-            String line;
-            while ((line = reader.readLine()) != null) {
-                if (start == -1) {
-                    if (parentKey != null && line.startsWith(parentKey)) {
-                        lastParentKeyPosition = totalLength;
-                        parentKey = null;
-                    }
-
-                    if (parentKey == null && line.startsWith(key)) {
-                        offset = totalLength - 1;
-                        start = totalLength + line.length() + 1;
-                    }
-                } else {
-                    if (line.startsWith("[")) {
-                        end = Math.max(-1, totalLength - emptyLines - 1);
-                        break;
-                    } else emptyLines = line.isEmpty() ? emptyLines + 1 : 0;
-                }
-                totalLength += line.length() + 1;
-            }
-
-            if (end == -1) end = totalLength - 1;
-            return start != -1 ? new Location(offset, start, end) : null;
-        } catch (IOException e) {
-            throw abort(e);
-        }
-    }
-
-    private Location getParentKeyLocation(String key) {
-        String[] parts = key.split("\\\\");
-        ArrayList<String> stack = new ArrayList<>(Arrays.asList(parts).subList(0, parts.length - 1));
-
-        while (!stack.isEmpty()) {
-            String currentKey = String.join("\\", stack);
-            Location location = getKeyLocation(currentKey, true);
-            if (location != null) return location;
-            stack.remove(stack.size() - 1);
-        }
-
         return null;
     }
 
-    private Location getValueLocation(Location keyLocation, String name) {
-        if (keyLocation.start == keyLocation.end) return null;
-        try (BufferedReader reader = new BufferedReader(new FileReader(source), StreamUtils.BUFFER_SIZE)) {
-            reader.skip(keyLocation.start);
-            name = name != null ? "\"" + escape(name) + "\"=" : "@=";
-            int totalLength = 0;
-            int start = -1;
-            int end = -1;
-            int offset = 0;
-
-            String line;
-            while ((line = reader.readLine()) != null && totalLength < keyLocation.length()) {
-                if (start == -1) {
-                    if (line.startsWith(name)) {
-                        offset = totalLength - 1;
-                        start = totalLength + name.length();
-                    }
-                } else {
-                    if (line.isEmpty() || lineHasName(line)) {
-                        end = totalLength - 1;
-                        break;
-                    }
-                }
-                totalLength += line.length() + 1;
+    private Location getValueLocation(Location section, String prefix) {
+        int offset = section.start;
+        while (offset < section.end) {
+            int end = lineEnd(offset);
+            if (end - offset >= prefix.length() && prefix.equals(text.substring(offset, offset + prefix.length()))) {
+                // Hex data can span several lines with a trailing backslash.
+                while (end < section.end && text.charAt(end - 1) == '\\') end = lineEnd(end + 1);
+                return new Location(offset, offset + prefix.length(), end);
             }
-
-            if (end == -1) end = totalLength - 1;
-            return start != -1 ? new Location(keyLocation.start + offset, keyLocation.start + start, keyLocation.start + end) : null;
-        } catch (IOException e) {
-            throw abort(e);
+            offset = end + 1;
         }
+        return null;
     }
 
     public void importReg(String regFile) {
@@ -423,8 +274,9 @@ public class WineRegistryEditor implements Closeable {
                     }
                 }
             }
-        } catch (JSONException e) {
-            throw new RuntimeException(e);
+        } catch (JSONException | NumberFormatException e) {
+            modified = false;
+            throw new IllegalArgumentException(e);
         }
     }
 }
