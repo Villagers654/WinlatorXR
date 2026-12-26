@@ -19,7 +19,7 @@
 package com.winlator.xr.io;
 
 import android.opengl.GLES20;
-import android.os.Build;
+import com.winlator.xr.utils.XrDevice;
 import android.util.DisplayMetrics;
 import android.util.Log;
 import android.util.Pair;
@@ -400,7 +400,7 @@ public class XrRenderer extends GLRenderer {
                         scale = xServer.screenInfo.height / (float)drawable.width / aspect;
                         // Keep the keyboard inside the trimmed SBS eye
                         scale *= 1 - 2 * sbsTrim;
-                    } else if (Build.MANUFACTURER.compareToIgnoreCase("PICO") == 0) {
+                    } else if (XrDevice.isPico()) {
                         scale = 0.75f;
                         DisplayMetrics displayMetrics = new DisplayMetrics();
                         XrActivity.getInstance().getWindowManager().getDefaultDisplay().getMetrics(displayMetrics);

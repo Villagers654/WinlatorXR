@@ -21,7 +21,7 @@ package com.winlator.xr.ui;
 import android.app.Activity;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
-import android.os.Build;
+import com.winlator.xr.utils.XrDevice;
 import android.view.View;
 import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
@@ -56,7 +56,7 @@ public class XrDialog extends ContentDialog {
         setTitle(R.string.xr);
 
         View parent = findViewById(R.id.LLDialog);
-        if (Build.MANUFACTURER.compareToIgnoreCase("PICO") == 0) {
+        if (XrDevice.isPico()) {
             parent.getLayoutParams().width = (int) UnitUtils.dpToPx(UnitUtils.pxToDp(AppUtils.getScreenWidth()) * 0.5f);
         } else {
             parent.getLayoutParams().width = 1024;

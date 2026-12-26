@@ -204,7 +204,7 @@ public class XrActivity extends XServerDisplayActivity {
         }
         super.onCreate(savedInstanceState);
         loadSessionSettings();
-        sendManufacturer(Build.MANUFACTURER.toUpperCase());
+        sendManufacturer(XrDevice.isPico() ? "PICO" : Build.MANUFACTURER);
 
         instance = this;
         if (xrInput == null) {

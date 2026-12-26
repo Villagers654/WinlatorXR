@@ -33,14 +33,21 @@ public class XrDevice {
         UNKNOWN_DEVICE
     }
 
+    // A headset may report its vendor only in the brand or the model.
+    public static boolean isPico() {
+        return hasPicoPrefix(Build.MANUFACTURER) || hasPicoPrefix(Build.BRAND) || hasPicoPrefix(Build.MODEL);
+    }
+
+    private static boolean hasPicoPrefix(String value) {
+        return value != null && value.regionMatches(true, 0, "PICO", 0, 4);
+    }
+
     public static HmdModel getDevice() {
-        if (Build.MANUFACTURER.compareToIgnoreCase("PICO") == 0) {
+        if (isPico()) {
             return getPicoDevice();
-        } else if (Build.MANUFACTURER.compareToIgnoreCase("PLAY FOR DREAM") == 0) {
+        } else if ("PLAY FOR DREAM".equalsIgnoreCase(Build.MANUFACTURER)) {
             return HmdModel.PLAY_FOR_DREAM_UNKNOWN;
-        } else if (Build.MANUFACTURER.compareToIgnoreCase("OCULUS") == 0) {
-            return getQuestDevice();
-        } else if (Build.MANUFACTURER.compareToIgnoreCase("META") == 0) {
+        } else if ("OCULUS".equalsIgnoreCase(Build.MANUFACTURER) || "META".equalsIgnoreCase(Build.MANUFACTURER)) {
             return getQuestDevice();
         } else {
             return HmdModel.UNKNOWN_DEVICE;
@@ -75,18 +82,16 @@ public class XrDevice {
 
         if (model.isEmpty()) return manufacturer.isEmpty() ? "Unknown device" : manufacturer;
         if (manufacturer.isEmpty()) return model;
-        if (model.toLowerCase().startsWith(manufacturer.toLowerCase())) return model;
+        if (model.regionMatches(true, 0, manufacturer, 0, manufacturer.length())) return model;
         return manufacturer + " " + model;
     }
 
     public static Class getRuntime() {
-        if (Build.MANUFACTURER.compareToIgnoreCase("PICO") == 0) {
+        if (isPico()) {
             return Pico.class;
-        } else if (Build.MANUFACTURER.compareToIgnoreCase("PLAY FOR DREAM") == 0) {
+        } else if ("PLAY FOR DREAM".equalsIgnoreCase(Build.MANUFACTURER)) {
             return PlayForDream.class;
-        } else if (Build.MANUFACTURER.compareToIgnoreCase("OCULUS") == 0) {
-            return MetaQuest.class;
-        } else if (Build.MANUFACTURER.compareToIgnoreCase("META") == 0) {
+        } else if ("OCULUS".equalsIgnoreCase(Build.MANUFACTURER) || "META".equalsIgnoreCase(Build.MANUFACTURER)) {
             return MetaQuest.class;
         } else {
             // Hosts launch this activity only on an Android OpenXR headset.
@@ -102,7 +107,7 @@ public class XrDevice {
     private static XrDevice.HmdModel getPicoDevice() {
         return switch (Build.PRODUCT) {
             case "Pico Neo 3", "Pico_Neo_3", "A7P10", "A7H10" -> HmdModel.PICO_NEO_3_LINK;
-            case "Pico 4", "Pico_4", "PICO 4", "PICO_4", "Pico A8110", "PICO A8110", "Pico_A8110", "PICOA8110", "A8110", "pheonix" -> HmdModel.PICO_4;
+            case "Pico 4", "Pico_4", "PICO 4", "PICO_4", "Pico A8110", "PICO A8110", "Pico_A8110", "PICOA8110", "A8110", "phoenix", "pheonix" -> HmdModel.PICO_4;
             case "PICO 4 Ultra", "Pico_A9210", "A9210", "sparrow" -> XrDevice.HmdModel.PICO_4_ULTRA;
             default -> XrDevice.HmdModel.PICO_UNKNOWN;
         };

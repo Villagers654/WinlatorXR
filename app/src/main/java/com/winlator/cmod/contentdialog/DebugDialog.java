@@ -1,7 +1,7 @@
 package com.winlator.cmod.contentdialog;
 
 import android.content.Context;
-import android.os.Build;
+import com.winlator.xr.utils.XrDevice;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.widget.ImageButton;
@@ -30,7 +30,7 @@ public class DebugDialog extends ContentDialog implements Callback<String> {
         setTitle(context.getString(R.string.logs));
         logView = findViewById(R.id.LogView);
 
-        if (Build.MANUFACTURER.compareToIgnoreCase("PICO") == 0) {
+        if (XrDevice.isPico()) {
             logView.getLayoutParams().width = (int)UnitUtils.dpToPx(UnitUtils.pxToDp(AppUtils.getScreenWidth()) * 0.5f);
         } else {
             logView.getLayoutParams().width = 1024;
