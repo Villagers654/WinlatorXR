@@ -687,7 +687,7 @@ bool InitBlitResources(Session& s) {
     cbDesc.StructureByteStride = 0;
     hr = s.d3d11Device->CreateBuffer(&cbDesc, nullptr, s.blitConstantBuffer.GetAddressOf());
     if (FAILED(hr)) {
-        Logf("[SimXR] Failed to create blit constant buffer: 0x%08X", hr);
+        Logf("[SimXR] Failed to create blit constant buffer: 0x%08lX", (unsigned long)hr);
         return false;
     }
 
@@ -700,7 +700,7 @@ bool InitBlitResources(Session& s) {
     }
     hr = s.d3d11Device->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(),
                                            nullptr, s.blitVS.GetAddressOf());
-    if (FAILED(hr)) { Logf("[SimXR] Failed to create VS: 0x%08X", hr); return false; }
+    if (FAILED(hr)) { Logf("[SimXR] Failed to create VS: 0x%08lX", (unsigned long)hr); return false; }
 
     // Compile PS
     hr = D3DCompile(shaderSource, strlen(shaderSource), "BlitShader", nullptr, nullptr,
@@ -711,7 +711,7 @@ bool InitBlitResources(Session& s) {
     }
     hr = s.d3d11Device->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(),
                                           nullptr, s.blitPS.GetAddressOf());
-    if (FAILED(hr)) { Logf("[SimXR] Failed to create PS: 0x%08X", hr); return false; }
+    if (FAILED(hr)) { Logf("[SimXR] Failed to create PS: 0x%08lX", (unsigned long)hr); return false; }
 
     // OpenXR Frame Data Shader
     const char* solidColorShaderSource = R"(
@@ -757,7 +757,7 @@ bool InitBlitResources(Session& s) {
     hr = s.d3d11Device->CreateVertexShader(s.solidColorVSBlob->GetBufferPointer(), s.solidColorVSBlob->GetBufferSize(), nullptr, s.solidColorVS.GetAddressOf());
     if (FAILED(hr))
     {
-        Logf("[WinXrApi] Failed to create VS: 0x%08X", hr);
+        Logf("[WinXrApi] Failed to create VS: 0x%08lX", (unsigned long)hr);
         return false;
     }
 
@@ -773,7 +773,7 @@ bool InitBlitResources(Session& s) {
     hr = s.d3d11Device->CreatePixelShader(s.solidColorPSBlob->GetBufferPointer(), s.solidColorPSBlob->GetBufferSize(), nullptr, s.solidColorPS.GetAddressOf());
     if (FAILED(hr))
     {
-        Logf("[WinXrApi] Failed to create PS: 0x%08X", hr);
+        Logf("[WinXrApi] Failed to create PS: 0x%08lX", (unsigned long)hr);
         return false;
     }
 
@@ -787,7 +787,7 @@ bool InitBlitResources(Session& s) {
     sampDesc.MinLOD = 0;
     sampDesc.MaxLOD = D3D11_FLOAT32_MAX;
     hr = s.d3d11Device->CreateSamplerState(&sampDesc, s.samplerState.GetAddressOf());
-    if (FAILED(hr)) { Logf("[SimXR] Failed to create SamplerState: 0x%08X", hr); return false; }
+    if (FAILED(hr)) { Logf("[SimXR] Failed to create SamplerState: 0x%08lX", (unsigned long)hr); return false; }
 
     // Create Rasterizer State with culling disabled
     D3D11_RASTERIZER_DESC rsDesc{};
@@ -799,7 +799,7 @@ bool InitBlitResources(Session& s) {
     rsDesc.MultisampleEnable = FALSE;
     rsDesc.AntialiasedLineEnable = FALSE;
     hr = s.d3d11Device->CreateRasterizerState(&rsDesc, s.noCullRS.GetAddressOf());
-    if (FAILED(hr)) { Logf("[SimXR] Failed to create RasterizerState: 0x%08X", hr); return false; }
+    if (FAILED(hr)) { Logf("[SimXR] Failed to create RasterizerState: 0x%08lX", (unsigned long)hr); return false; }
 
     // Quad layers composite over the eyes as OpenXR defines: without the blend bit the quad is opaque
     // and its alpha ignored, so the eyes' alpha is kept; with it, colour is premultiplied unless flagged
@@ -817,7 +817,7 @@ bool InitBlitResources(Session& s) {
             ? D3D11_COLOR_WRITE_ENABLE_RED | D3D11_COLOR_WRITE_ENABLE_GREEN | D3D11_COLOR_WRITE_ENABLE_BLUE
             : D3D11_COLOR_WRITE_ENABLE_ALL;
         hr = s.d3d11Device->CreateBlendState(&blendDesc, s.quadBlend[i].GetAddressOf());
-        if (FAILED(hr)) { Logf("[SimXR] Failed to create quad BlendState: 0x%08X", hr); return false; }
+        if (FAILED(hr)) { Logf("[SimXR] Failed to create quad BlendState: 0x%08lX", (unsigned long)hr); return false; }
     }
 
     if (verboseLogging) Log("[SimXR] Blit resources initialized successfully.");
@@ -938,7 +938,7 @@ static XrResult XRAPI_PTR xrGetD3D11GraphicsRequirementsKHR_runtime(
     Microsoft::WRL::ComPtr<IDXGIFactory1> f;
     HRESULT hr = CreateDXGIFactory1(IID_PPV_ARGS(f.GetAddressOf()));
     if (FAILED(hr)) {
-        Logf("[SimXR] CreateDXGIFactory1 failed: 0x%08X", hr);
+        Logf("[SimXR] CreateDXGIFactory1 failed: 0x%08lX", (unsigned long)hr);
         return XR_ERROR_RUNTIME_FAILURE;
     }
 
@@ -1240,8 +1240,6 @@ static XrResult XRAPI_PTR xrCreateInstance_runtime(const XrInstanceCreateInfo* c
     ShowCursor(FALSE);
 
     Logf("[WinXrApi] Starting Up");
-    WSADATA wsaData;
-    WSAStartup(MAKEWORD(2, 2), &wsaData);
 
     std::filesystem::path tmpPath = "Z:/";
     std::filesystem::path dirPath = "Z:/tmp/xr";
@@ -2282,6 +2280,7 @@ namespace rt {
             case XR_SESSION_STATE_STOPPING: stateName = "STOPPING"; break;
             case XR_SESSION_STATE_LOSS_PENDING: stateName = "LOSS_PENDING"; break;
             case XR_SESSION_STATE_EXITING: stateName = "EXITING"; break;
+            default: break;
         }
         if (verboseLogging) Logf("[SimXR] PushState: Session %llu -> %s", (unsigned long long)s, stateName);
 
@@ -3127,7 +3126,7 @@ static void presentProjection(rt::Session& s, const XrCompositionLayerProjection
                                                nullptr, 0, D3D11_SDK_VERSION,
                                                &s.d3d11Device, &featureLevel, &s.d3d11Context);
                 if (FAILED(hr)) {
-                    Logf("[SimXR] Failed to create D3D11 device for GL preview: 0x%08X", hr);
+                    Logf("[SimXR] Failed to create D3D11 device for GL preview: 0x%08lX", (unsigned long)hr);
                     return;
                 }
                 Log("[SimXR] Created D3D11 device for OpenGL preview");
@@ -3216,13 +3215,13 @@ static void presentProjection(rt::Session& s, const XrCompositionLayerProjection
             if (leftTex2D) {
                 HRESULT hr = s.d3d11Device->CreateShaderResourceView(leftTex2D.Get(), nullptr, leftSRV.GetAddressOf());
                 if (FAILED(hr) && glFrameCount % 60 == 1) {
-                    Logf("[SimXR] GL PREVIEW: CreateSRV for left failed: 0x%08X", hr);
+                    Logf("[SimXR] GL PREVIEW: CreateSRV for left failed: 0x%08lX", (unsigned long)hr);
                 }
             }
             if (rightTex2D) {
                 HRESULT hr = s.d3d11Device->CreateShaderResourceView(rightTex2D.Get(), nullptr, rightSRV.GetAddressOf());
                 if (FAILED(hr) && glFrameCount % 60 == 1) {
-                    Logf("[SimXR] GL PREVIEW: CreateSRV for right failed: 0x%08X", hr);
+                    Logf("[SimXR] GL PREVIEW: CreateSRV for right failed: 0x%08lX", (unsigned long)hr);
                 }
             }
 
@@ -3354,7 +3353,7 @@ static void presentProjection(rt::Session& s, const XrCompositionLayerProjection
                     cbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
                     HRESULT hr = s.d3d11Device->CreateBuffer(&cbDesc, nullptr, s.colorConstantBuffer.GetAddressOf());
                     if (FAILED(hr)) {
-                        Logf("[WinXrApi] Failed to create color constant buffer: 0x%08X", hr);
+                        Logf("[WinXrApi] Failed to create color constant buffer: 0x%08lX", (unsigned long)hr);
                         // Release resources
                         vertexBuffer->Release();
                         return;
@@ -3422,7 +3421,7 @@ static void presentProjection(rt::Session& s, const XrCompositionLayerProjection
 
                 HRESULT presentHr = s.previewSwapchain->Present(1, 0);
                 if (FAILED(presentHr) && glFrameCount % 60 == 1) {
-                    Logf("[SimXR] GL PREVIEW: Present FAILED with hr=0x%08X", presentHr);
+                    Logf("[SimXR] GL PREVIEW: Present FAILED with hr=0x%08lX", (unsigned long)presentHr);
                 }
             } else {
                 g_presentPending = true;

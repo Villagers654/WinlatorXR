@@ -18,6 +18,7 @@ jobs:
             app/src/main/java
             app/src/main/jniLibs
             app/src/main/res
+            check
             gradle
             tools
       - name: Fetch SDK headers and the pinned compiler
@@ -61,6 +62,10 @@ jobs:
           for arch in i686 arm64ec; do
             "$LLVM_MINGW/bin/$arch-w64-mingw32-clang" -fsyntax-only tools/wxr_bridge/wxr_bridge_pe.c
           done
+      - name: Link the bridge and extract the release's i386 drivers
+        id: drivers
+        if: always()
+        run: bash check/drivers.sh
       - uses: actions/setup-java@v5
         if: always()
         with:
@@ -69,5 +74,6 @@ jobs:
       - name: Compile Android game activity and installer
         if: always()
         run: |
-          sdkmanager 'platforms;android-36' 'build-tools;37.0.0'
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;37.0.0'
+          chmod +x gradlew
           ./gradlew --no-daemon --no-configuration-cache --max-workers=2 :app:compileReleaseJavaWithJavac

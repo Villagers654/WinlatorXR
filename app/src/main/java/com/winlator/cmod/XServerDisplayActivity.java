@@ -1697,8 +1697,13 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
     }
 
     private void configureGraphics() {
-        DXVKConfigDialog.setEnvVars(this, dxwrapperConfig, envVars, getRefreshRate());
-        VKD3DConfigDialog.setEnvVars(this, dxwrapperConfig, envVars, getRefreshRate());
+        // The embedded runtime paces frames against the headset's predicted
+        // display times. The container's preferred Hz may not be a panel mode.
+        boolean xrPaced = this instanceof XrActivity && PcvrRuntime.isEnabled(shortcut)
+                && getIntent().hasExtra(EmbeddedRuntime.SESSION);
+        int automaticLimit = xrPaced ? 0 : getRefreshRate();
+        DXVKConfigDialog.setEnvVars(this, dxwrapperConfig, envVars, automaticLimit);
+        VKD3DConfigDialog.setEnvVars(this, dxwrapperConfig, envVars, automaticLimit);
 
         boolean useDRI3 = preferences.getBoolean("use_dri3", true);
         if (!useDRI3) {
