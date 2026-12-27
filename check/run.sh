@@ -26,14 +26,13 @@ for arch in i686 x86_64; do
 done
 
 sudo apt-get -qq update > "$root/apt.log" 2>&1 || tail -n 12 "$root/apt.log"
-sudo apt-get -q -y --no-install-recommends install libvulkan1 mesa-vulkan-drivers xvfb xauth libxcomposite1 libxrandr2 libasound2t64 libxinerama1 libxcursor1 libxi6 > "$root/apt.log"
+sudo apt-get -q -y --no-install-recommends install libvulkan1 mesa-vulkan-drivers xvfb xauth libxcomposite1 libxrandr2 libasound2t64 libfreetype6 fonts-dejavu-core libxinerama1 libxcursor1 libxi6 > "$root/apt.log"
 cd "$root"
 curl -fsSL --retry 3 -o ge.tar.gz https://github.com/GloriousEggroll/proton-ge-custom/releases/download/GE-Proton11-20/GE-Proton11-20-x86_64.tar.gz
 echo '7a5212a5ef8329daebd726afa45db6281f8e9d7d7b1f9da17db3020f8c22bff1  ge.tar.gz' | sha256sum -c -
 tar -xzf ge.tar.gz
 ge=$(dirname "$(dirname "$(find "$root"/GE* -name wineserver -path '*/files/bin/*' -print -quit)")")
 ls -l "$ge/bin"
-find "$ge" \( -name d3d12.dll -o -name d3d11.dll -o -name d3d12core.dll \) -exec file {} \;
 export DISPLAY=:97 WINEDEBUG=-all WINEPREFIX="$root/prefix" LP_NUM_THREADS=3 DXVK_LOG_LEVEL=warn VKD3D_DEBUG=warn
 export WINEDLLOVERRIDES="winemenubuilder.exe,mscoree,mshtml=d"
 export VK_DRIVER_FILES=$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)
@@ -43,28 +42,27 @@ display=$!
 python3 -u ../check/host.py > "$root/peer.log" 2>&1 &
 peer=$!
 export PATH=$ge/bin:$PATH
-export LD_LIBRARY_PATH=$ge/lib64:$ge/lib:${LD_LIBRARY_PATH:-}
 wine="$ge/bin/wine"
 trap 'wineserver -k || true; kill "$display" "$peer" || true; tail -12 "$root/peer.log"' EXIT
-timeout 60 "$wine" cmd /c ver
-wineserver -p600
+wineserver -p600 || echo "Already started"
+timeout 60 "$wine" cmd /c ver || { status=$?; echo "prefix creation exited $status"; test -d "$WINEPREFIX/drive_c"; }
 cfg="$root/driveD/Winlator/oxrwxr"
 mkdir -p "$cfg/logs" /tmp/xr
-ln -s "$root/driveD" "$WINEPREFIX/dosdevices/d:"
+ln -sfn "$root/driveD" "$WINEPREFIX/dosdevices/d:"
 printf 'PICO\nPICO 4\n13\n2025\n1024x768\n61x59\nBINARY_UDP\n' > /tmp/xr/system
 export WINEDLLOVERRIDES="dxgi,d3d11,d3d12,d3d12core=n,b;$WINEDLLOVERRIDES"
 failures=0
 exercise() {
-  local arch=$1 driver=$2 api=$3 mode=$4 flag=true src=syswow64 lib=lib
+  local arch=$1 driver=$2 api=$3 mode=$4 flag=true src=syswow64 lib=i386-windows
   echo "TEST $arch $driver $api $mode"
   cd "$root/$arch"
-  if [ "$arch" = x86_64 ]; then src=system32; lib=lib64; fi
+  if [ "$arch" = x86_64 ]; then src=system32; lib=x86_64-windows; fi
   if [ "$mode" = preview ]; then flag=false; fi
   printf 'direct_transport=%s\n' "$flag" > "$cfg/conf.txt"
   : > "$cfg/logs/openxr_wxr.log"
   if [ "$driver" = ge ]; then
-    cp "$ge/$lib/wine/dxvk/"{dxgi,d3d11}.dll .
-    cp "$ge/$lib/wine/vkd3d-proton/"d3d12*.dll .
+    cp "$ge/lib/wine/dxvk/$lib/"{dxgi,d3d11}.dll .
+    cp "$ge/lib/wine/vkd3d-proton/$lib/"d3d12*.dll .
   elif [ "$driver" != vk ]; then
     cp "$root/$driver/$src/"{dxgi,d3d11}.dll .
   fi
