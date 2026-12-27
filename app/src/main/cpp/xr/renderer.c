@@ -17,7 +17,8 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-#include <malloc.h>
+#include <stdlib.h>
+#include <unistd.h>
 #include <assert.h>
 #include <string.h>
 #include <math.h>
@@ -203,7 +204,7 @@ bool XrRendererInitFrame(struct XrEngine* engine, struct XrRenderer* renderer)
     }
 
     update_passthrough(engine, renderer);
-    XrEngineWaitForFrame(engine);
+    if (!XrEngineWaitForFrame(engine)) return false;
 
     XrViewLocateInfo projection_info = {};
     projection_info.type = XR_TYPE_VIEW_LOCATE_INFO;
@@ -217,12 +218,51 @@ bool XrRendererInitFrame(struct XrEngine* engine, struct XrRenderer* renderer)
     uint32_t projection_capacity = XrMaxNumEyes;
     uint32_t projection_count = projection_capacity;
 
-    OXR(xrLocateViews(engine->Session, &projection_info, &view_state, projection_capacity,
-                      &projection_count, renderer->Projections));
+    XrResult result = xrLocateViews(engine->Session, &projection_info, &view_state,
+                                    projection_capacity, &projection_count, renderer->Projections);
+    renderer->ViewFlags = XR_SUCCEEDED(result) && projection_count == XrMaxNumEyes
+            ? view_state.viewStateFlags : 0;
     return true;
 }
 
-void XrRendererLockFrame(struct XrEngine* engine, struct XrRenderer* renderer) {
+// Scale the four angles independently so an asymmetric lens stays asymmetric.
+// The projection must remain inside the front hemisphere for the guest's tan().
+static float scaled_angle(float angle, float scale)
+{
+    const float limit = 1.57079632679f - 0.0001f;
+    return fmaxf(-limit, fminf(limit, angle * scale));
+}
+
+static void capture_optics(struct XrEngine* engine, struct XrRenderer* renderer)
+{
+    const int frame = renderer->FrameSync;
+    renderer->OpticsValid[frame] = false;
+    const XrViewStateFlags views = XR_VIEW_STATE_ORIENTATION_VALID_BIT | XR_VIEW_STATE_POSITION_VALID_BIT;
+    const XrSpaceLocationFlags valid = XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT;
+    XrSpaceLocation head = {XR_TYPE_SPACE_LOCATION};
+    if ((renderer->ViewFlags & views) != views ||
+        XR_FAILED(xrLocateSpace(engine->HeadSpace, engine->CurrentSpace, engine->PredictedDisplayTime, &head)) ||
+        (head.locationFlags & valid) != valid) return;
+
+    renderer->HeadPose = head.pose;
+    XrPosef inverse = XrPosefInvert(head.pose);
+    const float sx = renderer->ConfigFloat[CONFIG_VIEWPORT_FOV_SCALE];
+    const float sy = renderer->ConfigFloat[CONFIG_VIEWPORT_FOV_SCALE_Y];
+    for (int eye = 0; eye < XrMaxNumEyes; ++eye) {
+        const XrView* view = &renderer->Projections[eye];
+        renderer->EyeInHead[eye] = XrPosefMultiply(inverse, view->pose);
+        XrFovf fov = view->fov;
+        if (!(fov.angleLeft < fov.angleRight && fov.angleDown < fov.angleUp)) return;
+        fov.angleLeft = scaled_angle(fov.angleLeft, sx);
+        fov.angleRight = scaled_angle(fov.angleRight, sx);
+        fov.angleUp = scaled_angle(fov.angleUp, sy);
+        fov.angleDown = scaled_angle(fov.angleDown, sy);
+        renderer->EyeFov[eye][frame] = fov;
+    }
+    renderer->OpticsValid[frame] = true;
+}
+
+bool XrRendererLockFrame(struct XrEngine* engine, struct XrRenderer* renderer) {
     // Get the HMD pose, predicted for the middle of the time period during which
     // the new eye images will be displayed. The number of frames predicted ahead
     // depends on the pipeline depth of the engine and the synthesis rate.
@@ -230,15 +270,16 @@ void XrRendererLockFrame(struct XrEngine* engine, struct XrRenderer* renderer) {
     XrFrameBeginInfo begin_frame_info = {};
     begin_frame_info.type = XR_TYPE_FRAME_BEGIN_INFO;
     begin_frame_info.next = NULL;
-    OXR(xrBeginFrame(engine->Session, &begin_frame_info));
+    if (XR_FAILED(xrBeginFrame(engine->Session, &begin_frame_info))) return false;
 
     float fovx = 0;
     float fovy = 0;
     renderer->FrameSync = renderer->FrameSync + XrFrameSyncStep;
     if (renderer->FrameSync >= XrMaxFrameSync) renderer->FrameSync = 0;
+    capture_optics(engine, renderer);
     for (int eye = 0; eye < XrMaxNumEyes; eye++) {
-        fovx += fabs(renderer->Projections[eye].fov.angleDown - renderer->Projections[eye].fov.angleUp) / 2.0f;
-        fovy += fabs(renderer->Projections[eye].fov.angleRight - renderer->Projections[eye].fov.angleLeft) / 2.0f;
+        fovx += fabs(renderer->Projections[eye].fov.angleRight - renderer->Projections[eye].fov.angleLeft) / 2.0f;
+        fovy += fabs(renderer->Projections[eye].fov.angleDown - renderer->Projections[eye].fov.angleUp) / 2.0f;
         memcpy(&renderer->InvertedViewPose[eye][renderer->FrameSync], &renderer->Projections[eye].pose, sizeof(XrPosef));
     }
     // Ensure there is enough overlap for late reprojection
@@ -250,7 +291,9 @@ void XrRendererLockFrame(struct XrEngine* engine, struct XrRenderer* renderer) {
 
     XrSpaceLocation loc = {};
     loc.type = XR_TYPE_SPACE_LOCATION;
-    OXR(xrLocateSpace(engine->HeadSpace, engine->StageSpace, engine->PredictedDisplayTime, &loc));
+    if (engine->StageSpace != XR_NULL_HANDLE) {
+        OXR(xrLocateSpace(engine->HeadSpace, engine->StageSpace, engine->PredictedDisplayTime, &loc));
+    }
     renderer->HmdStage = loc.pose;
 
     // Tell the game only once the poses include the recenter, or it offsets from stale ones
@@ -258,16 +301,29 @@ void XrRendererLockFrame(struct XrEngine* engine, struct XrRenderer* renderer) {
     {
         renderer->RecenterCount++;
         renderer->RecenterEventPending = false;
+        renderer->RefreshBounds = true;
+    }
+    if (renderer->RefreshBounds) {
+        XrExtent2Df bounds = {};
+        if (renderer->StageSupported && xrGetReferenceSpaceBoundsRect(engine->Session,
+                XR_REFERENCE_SPACE_TYPE_STAGE, &bounds) == XR_SUCCESS) {
+            renderer->StageBounds = bounds;
+        } else {
+            memset(&renderer->StageBounds, 0, sizeof(renderer->StageBounds));
+        }
+        renderer->RefreshBounds = false;
     }
 
     renderer->ConfigFloat[CONFIG_VIEWPORT_FOVX] = ToDegrees(fovx);
     renderer->ConfigFloat[CONFIG_VIEWPORT_FOVY] = ToDegrees(fovy);
-    renderer->HmdOrientation = XrQuaternionfEulerAngles(renderer->InvertedViewPose[0][renderer->FrameSync].orientation);
+    renderer->HmdOrientation = XrQuaternionfEulerAngles(renderer->OpticsValid[renderer->FrameSync]
+            ? renderer->HeadPose.orientation : renderer->InvertedViewPose[0][renderer->FrameSync].orientation);
     renderer->EdgeGlowRendered = false;
     memset(renderer->ScreenReleased, 0, sizeof(renderer->ScreenReleased));
     renderer->OverlayRendered = false;
     renderer->LayerCount = 0;
     memset(renderer->Layers, 0, sizeof(XrCompositorLayer) * XrMaxLayerCount);
+    return true;
 }
 
 // The overlay is addressed as one index past the eye framebuffers
@@ -608,7 +664,12 @@ void XrRendererFinishFrame(struct XrEngine* engine, struct XrRenderer* renderer)
                 frame = renderer->ConfigInt[CONFIG_AER] ? framesync[eye] : framesync[0];
             }
 
-            XrPosef pose = renderer->InvertedViewPose[0][frame];
+            // The sync pixel identifies the poses and per-eye FOV used for this
+            // image. A WXR7 guest still renders a symmetric, parallel frustum.
+            if (frame < 0 || frame >= XrMaxFrameSync || !renderer->OpticsValid[frame])
+                frame = renderer->FrameSync;
+            bool stereo = !direct && renderer->StereoPreview && renderer->OpticsValid[frame];
+            XrPosef pose = renderer->InvertedViewPose[stereo ? eye : 0][frame];
             if (renderer->ConfigInt[CONFIG_SBS] && (eye == 1))
             {
                 x += w;
@@ -617,7 +678,7 @@ void XrRendererFinishFrame(struct XrEngine* engine, struct XrRenderer* renderer)
             memset(&projection_layer_elements[eye], 0, sizeof(XrCompositionLayerProjectionView));
             projection_layer_elements[eye].type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
             projection_layer_elements[eye].pose = pose;
-            projection_layer_elements[eye].fov = fov;
+            projection_layer_elements[eye].fov = stereo ? renderer->EyeFov[eye][frame] : fov;
 
             memset(&projection_layer_elements[eye].subImage, 0, sizeof(XrSwapchainSubImage));
             projection_layer_elements[eye].subImage.swapchain = framebuffer->Handle;
@@ -778,7 +839,7 @@ void XrRendererFinishFrame(struct XrEngine* engine, struct XrRenderer* renderer)
     end_frame_info.type = XR_TYPE_FRAME_END_INFO;
     end_frame_info.displayTime = engine->PredictedDisplayTime;
     end_frame_info.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-    end_frame_info.layerCount = renderer->LayerCount;
+    end_frame_info.layerCount = engine->ShouldRender ? renderer->LayerCount : 0;
     end_frame_info.layers = layers;
     OXR(xrEndFrame(engine->Session, &end_frame_info));
 }
@@ -899,6 +960,7 @@ void XrRendererRecenter(struct XrEngine* engine, struct XrRenderer* renderer)
     if (engine->StageSpace != XR_NULL_HANDLE)
     {
         OXR(xrDestroySpace(engine->StageSpace));
+        engine->StageSpace = XR_NULL_HANDLE;
     }
     if (engine->FakeSpace != XR_NULL_HANDLE)
     {
@@ -924,8 +986,64 @@ void XrRendererRecenter(struct XrEngine* engine, struct XrRenderer* renderer)
     }
 
     // Update menu orientation on next frame with valid head tracking
+    renderer->RefreshBounds = true;
     renderer->RecenterPending = true;
 }
+
+static void request_display_rate(struct XrEngine* engine, int target)
+{
+    // A READY event can recur after a pause on the same session. Don't retry
+    // unsupported modes or reset the user's display rate on each resume.
+    if (target <= 0 || engine->RefreshRateChecked ||
+        !engine->PlatformFlag[PLATFORM_EXTENSION_REFRESHRATE]) return;
+    engine->RefreshRateChecked = true;
+
+    PFN_xrEnumerateDisplayRefreshRatesFB xrEnumerateDisplayRefreshRatesFB = NULL;
+    PFN_xrRequestDisplayRefreshRateFB xrRequestDisplayRefreshRateFB = NULL;
+    if (!LOAD_XR_PROC(xrEnumerateDisplayRefreshRatesFB) || !LOAD_XR_PROC(xrRequestDisplayRefreshRateFB)) return;
+
+    uint32_t capacity = 0, count = 0;
+    if (XR_FAILED(xrEnumerateDisplayRefreshRatesFB(engine->Session, 0, &capacity, NULL)) || !capacity) return;
+    float* rates = calloc(capacity, sizeof(*rates));
+    if (!rates) return;
+    XrResult result = xrEnumerateDisplayRefreshRatesFB(engine->Session, capacity, &count, rates);
+    // Settings are in whole Hz. Request the runtime's exact advertised value
+    // even when the corresponding panel mode has a fractional refresh rate.
+    float selected = 0, best = 0.5f;
+    if (XR_SUCCEEDED(result) && count <= capacity) {
+        for (uint32_t i = 0; i < count; ++i) {
+            float difference = fabsf(rates[i] - target);
+            if (difference < best) {
+                best = difference;
+                selected = rates[i];
+            }
+        }
+    }
+    free(rates);
+    if (!selected) return;
+
+    PFN_xrGetDisplayRefreshRateFB xrGetDisplayRefreshRateFB = NULL;
+    float current = 0;
+    if (LOAD_XR_PROC(xrGetDisplayRefreshRateFB) &&
+        XR_SUCCEEDED(xrGetDisplayRefreshRateFB(engine->Session, &current)) && current == selected) return;
+    OXR(xrRequestDisplayRefreshRateFB(engine->Session, selected));
+}
+
+#ifdef ANDROID
+static XrPerfSettingsLevelEXT sustained_level(int requested)
+{
+    // Older profiles defaulted to BOOST, which is intended for short bursts.
+    // Keep user-selected power savings and sustained settings intact.
+    switch (requested) {
+        case XR_PERF_SETTINGS_LEVEL_POWER_SAVINGS_EXT:
+        case XR_PERF_SETTINGS_LEVEL_SUSTAINED_LOW_EXT:
+        case XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT:
+            return (XrPerfSettingsLevelEXT)requested;
+        default:
+            return XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT;
+    }
+}
+#endif
 
 void XrRendererHandleSessionStateChanges(struct XrEngine* engine, struct XrRenderer* renderer, XrSessionState state)
 {
@@ -942,35 +1060,38 @@ void XrRendererHandleSessionStateChanges(struct XrEngine* engine, struct XrRende
         XrResult result;
         OXR(result = xrBeginSession(engine->Session, &session_begin_info));
         renderer->SessionActive = (result == XR_SUCCESS);
+        renderer->RefreshBounds = true;
         ALOGV("Session active = %d", renderer->SessionActive);
 
-        if (renderer->SessionActive && engine->PlatformFlag[PLATFORM_EXTENSION_REFRESHRATE])
-        {
-            PFN_xrRequestDisplayRefreshRateFB xrRequestDisplayRefreshRateFB = NULL;
-            if (LOAD_XR_PROC(xrRequestDisplayRefreshRateFB))
-            {
-                OXR(xrRequestDisplayRefreshRateFB(engine->Session, 72.0f));
-                OXR(xrRequestDisplayRefreshRateFB(engine->Session, (float)renderer->ConfigInt[CONFIG_FRAMERATE]));
-            }
-        }
+        if (!renderer->SessionActive) return;
+        request_display_rate(engine, renderer->ConfigInt[CONFIG_FRAMERATE]);
 #ifdef ANDROID
-        if (renderer->SessionActive && engine->PlatformFlag[PLATFORM_EXTENSION_PERFORMANCE])
+        if (engine->PlatformFlag[PLATFORM_EXTENSION_PERFORMANCE])
         {
             PFN_xrPerfSettingsSetPerformanceLevelEXT xrPerfSettingsSetPerformanceLevelEXT = NULL;
             if (LOAD_XR_PROC(xrPerfSettingsSetPerformanceLevelEXT))
             {
                 OXR(xrPerfSettingsSetPerformanceLevelEXT(engine->Session, XR_PERF_SETTINGS_DOMAIN_CPU_EXT,
-                                                         renderer->ConfigInt[CONFIG_LEVEL_CPU]));
+                                                         sustained_level(renderer->ConfigInt[CONFIG_LEVEL_CPU])));
                 OXR(xrPerfSettingsSetPerformanceLevelEXT(engine->Session, XR_PERF_SETTINGS_DOMAIN_GPU_EXT,
-                                                         renderer->ConfigInt[CONFIG_LEVEL_GPU]));
+                                                         sustained_level(renderer->ConfigInt[CONFIG_LEVEL_GPU])));
             }
+        }
+        if (engine->PlatformFlag[PLATFORM_EXTENSION_THREAD_SETTINGS])
+        {
             PFN_xrSetAndroidApplicationThreadKHR xrSetAndroidApplicationThreadKHR = NULL;
             if (LOAD_XR_PROC(xrSetAndroidApplicationThreadKHR))
             {
-                OXR(xrSetAndroidApplicationThreadKHR(engine->Session, XR_ANDROID_THREAD_TYPE_APPLICATION_MAIN_KHR,
-                                                      engine->MainThreadId));
-                OXR(xrSetAndroidApplicationThreadKHR(engine->Session, XR_ANDROID_THREAD_TYPE_RENDERER_MAIN_KHR,
-                                                      engine->RenderThreadId));
+                // READY is handled by the GL worker. Android's main looper
+                // runs on the process leader, which is a separate thread.
+                pid_t render = gettid();
+                pid_t app = getpid();
+                if (app != render) {
+                    OXR(xrSetAndroidApplicationThreadKHR(engine->Session,
+                            XR_ANDROID_THREAD_TYPE_APPLICATION_MAIN_KHR, app));
+                }
+                OXR(xrSetAndroidApplicationThreadKHR(engine->Session,
+                        XR_ANDROID_THREAD_TYPE_RENDERER_MAIN_KHR, render));
             }
         }
 #endif
@@ -1033,6 +1154,7 @@ void XrRendererHandleXrEvents(struct XrEngine* engine, struct XrRenderer* render
                 {
                     case XR_SESSION_STATE_FOCUSED:
                         renderer->SessionFocused = true;
+                        renderer->RefreshBounds = true;
                         break;
                     case XR_SESSION_STATE_VISIBLE:
                         renderer->SessionFocused = false;

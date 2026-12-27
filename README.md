@@ -33,12 +33,16 @@ processes have the same Android UID. Only launch trusted games.
    metadata and the NDK unwinder. Newer versions use Bionic directly.
    Keep native library extraction enabled and preserve the rest of the
    Proton tree, including both Windows architectures and the NLS tables.
-4. Call `EmbeddedRuntime.prepare` on a worker thread. Its callback receives the percentage of
+4. Call `EmbeddedRuntime.prepare(context, progress, dxvk)` on a worker thread.
+   Pass `auto` for the headset default or `dxvk` or `sarek` for a game override.
+   The callback receives the percentage of
    the bundled archives read and returns false to cancel. Provide each tar archive as a single XZ stream with CRC64 and a dictionary up to 64 MiB.
-   The decoder supports the ARM64 and x86 BCJ filters. The three content
+   The decoder supports the ARM64 and x86 BCJ filters. The two content
    packages retain their `.wcp` names. Package the signed
-   `runtime/imagefs.txz` and the three `runtime/contents/` archives for
-   Proton 11 ARM64EC, OXRWXR and OpenComposite without ZIP recompression. Supply the prefix as
+   `runtime/imagefs.txz` and the two `runtime/contents/` archives for
+   Proton 11 ARM64EC and OpenComposite without ZIP recompression.
+   Build the [Windows runtime and Wine bridge](tools/oxrwxr) from this checkout
+   and supply them as `runtime/oxrwxr.txz` in the same format. Supply the prefix as
    `runtime/prefix.txz` with only the C drive mapping. The initial setup
    shares unchanged Wine libraries through relative symbolic links, with
    a copy fallback on filesystems that cannot create them. Also store the

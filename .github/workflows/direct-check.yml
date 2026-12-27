@@ -1,0 +1,73 @@
+name: Direct runtime build
+on:
+  push:
+    branches: [runtime-direct]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            app/libs/Haptics
+            app/src/main/cpp
+            app/src/main/java
+            app/src/main/jniLibs
+            app/src/main/res
+            gradle
+            tools
+      - name: Fetch SDK headers and the pinned compiler
+        run: |
+          set -euo pipefail
+          git submodule update --init --depth 1 --recursive
+          echo "ANDROID_NDK=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
+          tool=llvm-mingw-20260922-ucrt-ubuntu-22.04-x86_64
+          curl -fLsS --retry 3 -o tool.tar.xz "https://github.com/mstorsjo/llvm-mingw/releases/download/20260922/$tool.tar.xz"
+          echo "bb7bb7654b33d5aa8712acb837c963b2e0c56352560c76105270a3268c665c21  tool.tar.xz" | sha256sum -c -
+          tar xJf tool.tar.xz
+          echo "LLVM_MINGW=$PWD/$tool" >> "$GITHUB_ENV"
+      - name: Compile the i686 and x86-64 OpenXR runtimes
+        id: guests
+        run: |
+          sh tools/oxrwxr/build.sh build/guest
+          for dll in build/guest/*.dll; do
+            "$LLVM_MINGW/bin/llvm-readobj" --coff-exports "$dll" | grep -E 'Name: xrNegotiateLoaderRuntimeInterface$'
+          done
+          sha256sum build/guest/*.dll
+      - name: Build the ARM64 compositor
+        if: always()
+        run: |
+          cmake -G Ninja -S app/src/main/cpp -B build/host \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 \
+            -DCMAKE_BUILD_TYPE=Release -DANDROID_STL=c++_static -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+          cmake --build build/host --target xr -j 3
+      - name: Check the Android Wine bridge against Proton 11
+        if: always()
+        run: |
+          ref=63a44331fa731813d55cea5f5e914c5995e4033b
+          git init -q proton
+          git -C proton remote add origin https://github.com/GameNative/proton-wine.git
+          git -C proton sparse-checkout set include
+          git -C proton fetch --depth 1 --filter=blob:none origin "$ref"
+          git -C proton checkout --detach "$ref"
+          "$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang" \
+            -fsyntax-only -D__WINESRC__ -DWINE_UNIX_LIB -DWXR_REQ_D3DKMT_OBJECT_OPEN=304 \
+            -Iproton/include -Iapp/src/main/cpp/xr tools/wxr_bridge/wxr_bridge_unix.c
+          for arch in i686 arm64ec; do
+            "$LLVM_MINGW/bin/$arch-w64-mingw32-clang" -fsyntax-only tools/wxr_bridge/wxr_bridge_pe.c
+          done
+      - uses: actions/setup-java@v5
+        if: always()
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Compile Android game activity and installer
+        if: always()
+        run: |
+          sdkmanager 'platforms;android-36' 'build-tools;37.0.0'
+          ./gradlew --no-daemon --no-configuration-cache --max-workers=2 :app:compileReleaseJavaWithJavac

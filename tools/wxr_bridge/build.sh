@@ -17,7 +17,7 @@
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
-out="$here/build"
+out=${1:-"$here/build"}
 mkdir -p "$out"
 
 : "${LLVM_MINGW:?set LLVM_MINGW}"
@@ -25,7 +25,7 @@ mkdir -p "$out"
 : "${WINE_SRC:?set WINE_SRC}"
 : "${WINE_LIB:?set WINE_LIB}"
 
-"$LLVM_MINGW/bin/arm64ec-w64-mingw32-clang" -O2 -Wall -Wextra -shared \
+"$LLVM_MINGW/bin/arm64ec-w64-mingw32-clang" -O2 -Wall -Wextra -shared -Wl,--no-insert-timestamp -s \
     -o "$out/wxr_bridge.dll" "$here/wxr_bridge_pe.c"
 
 # ntdll only hands a unixlib to a DLL carrying Wine's builtin signature at
@@ -35,7 +35,7 @@ printf 'Wine builtin DLL\000' | dd of="$out/wxr_bridge.dll" bs=1 seek=64 conv=no
 
 # 32-bit games load this one from lib/wine/i386-windows; --kill-at keeps the export undecorated.
 mkdir -p "$out/i386"
-"$LLVM_MINGW/bin/i686-w64-mingw32-clang" -O2 -Wall -Wextra -shared -Wl,--kill-at \
+"$LLVM_MINGW/bin/i686-w64-mingw32-clang" -O2 -Wall -Wextra -shared -Wl,--no-insert-timestamp -s -Wl,--kill-at \
     -o "$out/i386/wxr_bridge.dll" "$here/wxr_bridge_pe.c"
 printf 'Wine builtin DLL\000' | dd of="$out/i386/wxr_bridge.dll" bs=1 seek=64 conv=notrunc 2>/dev/null
 
@@ -51,12 +51,12 @@ done
 # Proton 11's own unix libs target android28. WXR_REQ_D3DKMT_OBJECT_OPEN is the
 # request number the installed win32u.so uses (disassemble its d3dkmt_object_open);
 # 304 for Proton-11.0-2-arm64ec-1, whose tree has three requests the branch lacks.
-"$cc" --target=aarch64-linux-android28 -O2 -Wall -Wextra -Wno-unused-parameter -fPIC -shared \
+"$cc" --target=aarch64-linux-android28 -O2 -Wall -Wextra -Wno-unused-parameter -fPIC -shared -Wl,-z,defs,-z,max-page-size=16384 -s \
     -Wno-missing-field-initializers -D__WINESRC__ -DWINE_UNIX_LIB -I"$WINE_SRC/include" \
     -I"$here/../../app/src/main/cpp/xr" \
     -DWXR_REQ_D3DKMT_OBJECT_OPEN="${WXR_REQ_D3DKMT_OBJECT_OPEN:-304}" \
     -o "$out/wxr_bridge.so" "$here/wxr_bridge_unix.c" \
-    "$WINE_LIB/ntdll.so" -lnativewindow -ldl
+    "$WINE_LIB/ntdll.so" -lnativewindow -ldl -lm
 
 echo "  -> $out/wxr_bridge.dll"
 echo "  -> $out/i386/wxr_bridge.dll"

@@ -20,7 +20,7 @@
 #include "input.h"
 #include "math.h"
 
-#include <sys/time.h>
+#include <math.h>
 #include <string.h>
 
 static bool suggest_profile(XrInstance instance, const char* profile,
@@ -251,7 +251,6 @@ void XrInputUpdate(struct XrEngine* engine, struct XrInput* input)
     get_info.subactionPath = XR_NULL_PATH;
 
     XrSession session = engine->Session;
-    XrInputProcessHaptics(input, session);
 
     if (input->LeftControllerAimSpace == XR_NULL_HANDLE) {
         input->LeftControllerAimSpace = XrInputCreateActionSpace(session, input->HandPoseLeft, input->LeftHandPath);
@@ -359,16 +358,25 @@ void XrInputUpdate(struct XrEngine* engine, struct XrInput* input)
 
 }
 
-void XrInputVibrate(struct XrInput* input, int duration, int chan, float intensity)
+// OpenXR owns the pulse lifetime. Re-applying or stopping every frame would
+// truncate long effects and turn short pulses into a frame-rate dependent buzz.
+void XrInputVibrate(struct XrInput* input, XrSession session, int hand,
+                    XrDuration duration, float amplitude, float frequency)
 {
-    if (input->VibrationChannelDuration[chan] > 0.0f)
+    if (hand < 0 || hand > 1 || !isfinite(amplitude) || !isfinite(frequency) ||
+        frequency < 0 || duration < XR_MIN_HAPTIC_DURATION) return;
+    XrHapticActionInfo info = {XR_TYPE_HAPTIC_ACTION_INFO};
+    info.action = hand == 0 ? input->VibrateLeftFeedback : input->VibrateRightFeedback;
+    if (!info.action) return;
+    if (duration == 0 || amplitude <= 0) {
+        OXR(xrStopHapticFeedback(session, &info));
         return;
-
-    if (input->VibrationChannelDuration[chan] == -1.0f && duration != 0.0f)
-        return;
-
-    input->VibrationChannelDuration[chan] = (float)duration;
-    input->VibrationChannelIntensity[chan] = intensity;
+    }
+    XrHapticVibration vibration = {XR_TYPE_HAPTIC_VIBRATION};
+    vibration.amplitude = fminf(amplitude, 1.0f);
+    vibration.duration = duration;
+    vibration.frequency = frequency;
+    OXR(xrApplyHapticFeedback(session, &info, (const XrHapticBaseHeader*)&vibration));
 }
 
 XrAction XrInputCreateAction(XrActionSet output_set, XrActionType type, const char* name,
@@ -475,66 +483,4 @@ XrAction XrInputGetControllerAction(struct XrInput* input, int type, int grip) {
 
 XrPath XrInputGetControllerPath(struct XrInput* input, int type) {
     return type == 1 ? input->LeftHandPath : input->RightHandPath;
-}
-
-int XrInputGetMilliseconds(struct XrInput* input)
-{
-    struct timeval tp;
-
-    gettimeofday(&tp, NULL);
-
-    if (!input->SysTimeBase)
-    {
-        input->SysTimeBase = tp.tv_sec;
-        return tp.tv_usec / 1000;
-    }
-
-    return (tp.tv_sec - input->SysTimeBase) * 1000 + tp.tv_usec / 1000;
-}
-
-void XrInputProcessHaptics(struct XrInput* input, XrSession session)
-{
-    static float last_frame_timestamp = 0.0f;
-    float timestamp = (float)(XrInputGetMilliseconds(input));
-    float frametime = timestamp - last_frame_timestamp;
-    last_frame_timestamp = timestamp;
-
-    for (int i = 0; i < 2; ++i)
-    {
-        if (input->VibrationChannelDuration[i] > 0.0f || input->VibrationChannelDuration[i] == -1.0f)
-        {
-            // fire haptics using output action
-            XrHapticVibration vibration = {};
-            vibration.type = XR_TYPE_HAPTIC_VIBRATION;
-            vibration.next = NULL;
-            vibration.amplitude = input->VibrationChannelIntensity[i];
-            vibration.duration = ToXrTime(input->VibrationChannelDuration[i]);
-            vibration.frequency = 150;
-            XrHapticActionInfo haptic_info = {};
-            haptic_info.type = XR_TYPE_HAPTIC_ACTION_INFO;
-            haptic_info.next = NULL;
-            haptic_info.action = i == 0 ? input->VibrateLeftFeedback : input->VibrateRightFeedback;
-            OXR(xrApplyHapticFeedback(session, &haptic_info, (const XrHapticBaseHeader*)&vibration));
-
-            if (input->VibrationChannelDuration[i] != -1.0f)
-            {
-                input->VibrationChannelDuration[i] -= frametime;
-
-                if (input->VibrationChannelDuration[i] < 0.0f)
-                {
-                    input->VibrationChannelDuration[i] = 0.0f;
-                    input->VibrationChannelIntensity[i] = 0.0f;
-                }
-            }
-        }
-        else
-        {
-            // Stop haptics
-            XrHapticActionInfo haptic_info = {};
-            haptic_info.type = XR_TYPE_HAPTIC_ACTION_INFO;
-            haptic_info.next = NULL;
-            haptic_info.action = i == 0 ? input->VibrateLeftFeedback : input->VibrateRightFeedback;
-            OXR(xrStopHapticFeedback(session, &haptic_info));
-        }
-    }
 }

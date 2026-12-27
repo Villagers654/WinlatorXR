@@ -8,6 +8,7 @@ import android.content.res.AssetManager;
 import android.os.Binder;
 import android.os.Bundle;
 import android.os.ResultReceiver;
+import android.util.Log;
 
 import com.winlator.cmod.container.Container;
 import com.winlator.cmod.container.ContainerManager;
@@ -47,7 +48,7 @@ import java.util.zip.ZipFile;
 public final class EmbeddedRuntime {
     private static final String PROTON = "Proton-11.0-2-arm64ec-7";
     private static final String IMAGE = "runtime/imagefs.txz";
-    private static final String OXR = "runtime/contents/OXRWXR_v41.wcp";
+    private static final String XR = "runtime/oxrwxr.txz";
     private static final String COMPOSITE = "runtime/contents/OpenComposite_v25.wcp";
     private static final String WINE = "runtime/contents/proton-11.0-2-arm64ec-wxr-vr.wcp";
     private static final String PREFIX = "runtime/prefix.txz";
@@ -56,9 +57,10 @@ public final class EmbeddedRuntime {
     private static final String AUDIO = "pulseaudio.txz";
     private static final String WRAPPER = "graphics_driver/" + DefaultVersion.PROTON11_GRAPHICS_DRIVER + ".txz";
     private static final String GRAPHICS = "graphics_driver/extra_libs.txz";
-    private static final String DXVK = "dxwrapper/dxvk-" + DefaultVersion.PROTON11_DXVK + ".txz";
     private static final String VKD3D = "dxwrapper/vkd3d-" + DefaultVersion.PROTON11_VKD3D + ".txz";
-    private static final String[] PROFILE = {FEX, COMMON, AUDIO, WRAPPER, GRAPHICS, DXVK, VKD3D};
+    private static final String[] PROFILE = {FEX, COMMON, AUDIO, WRAPPER, GRAPHICS, VKD3D, XR};
+    private static final String[] WINDOWS_LIB_DIRS = {"system32", "syswow64"};
+    private static final String[] DXVK_DLLS = {"d3d8.dll", "d3d9.dll", "d3d10core.dll", "d3d11.dll", "dxgi.dll"};
 
     /** Optional status text in the language chosen in the host app. */
     public static final String STARTING_TEXT = "com.winlator.xr.STARTING_TEXT";
@@ -99,16 +101,20 @@ public final class EmbeddedRuntime {
     }
 
     /** Run on a worker. Return false from progress (archive percentage) to cancel. */
-    public static synchronized File prepare(Context context, IntPredicate progress) throws IOException {
+    public static File prepare(Context context, IntPredicate progress) throws IOException {
+        return prepare(context, progress, "auto");
+    }
+
+    /** Select "dxvk" or "sarek", or use the headset default with "auto". */
+    public static synchronized File prepare(Context context, IntPredicate progress, String dxvk) throws IOException {
         Context app = context.getApplicationContext();
-        Setup setup = new Setup(app.getAssets(), progress);
+        Setup setup = new Setup(app.getAssets(), progress, DefaultVersion.proton11Dxvk(dxvk));
         try {
             setup.check();
             ImageFs image = ImageFs.find(app);
             installImage(image, setup);
             ContentsManager contents = new ContentsManager(app);
             contents.syncContents();
-            File xr = install(app, contents, OXR, "OXRWXR-OXRWXR_v41-41", setup);
             File vr = install(app, contents, COMPOSITE, "OpenComposite-OpenComposite_v25-25", setup);
             File proton = install(app, contents, WINE, PROTON, setup);
             setup.check();
@@ -121,7 +127,7 @@ public final class EmbeddedRuntime {
                         .put("emulator", Container.DEFAULT_EMULATOR)
                         .put("wincomponents", Container.DEFAULT_WINCOMPONENTS.replace("=1", "=0"))
                         .put("dxwrapperConfig", Container.defaultDXWrapperConfig(
-                                DefaultVersion.PROTON11_DXVK, DefaultVersion.PROTON11_VKD3D))
+                                setup.dxvk, DefaultVersion.PROTON11_VKD3D))
                         .put("graphicsDriver", DefaultVersion.PROTON11_GRAPHICS_DRIVER)
                         .put("graphicsDriverConfig", Container.defaultGraphicsDriverConfig(DefaultVersion.PROTON11_WRAPPER))
                         .put("fexcoreVersion", DefaultVersion.PROTON11_FEXCORE)
@@ -144,9 +150,13 @@ public final class EmbeddedRuntime {
             }
             mountDrives(drive.toPath().getParent());
             manager.activateContainer(container);
-            installProfile(app, setup, container, image.getRootDir(), drive);
+            installProfile(app, setup, container, image.getRootDir(), drive, proton);
+            Log.i("EmbeddedRuntime", "Selected DXVK " + setup.dxvk);
             setup.check();
-            linkLibraries(xr, new File(drive, "oxrwxr"), "openxr_wxr.dll", "openxr_wxr32.dll");
+            // Also repair older prefixes which copied Wine DLLs instead of linking them.
+            linkLibraries(new File(proton, "lib/wine/i386-windows"), new File(drive, "windows/syswow64"), "wxr_bridge.dll");
+            linkLibraries(new File(proton, "lib/wine/aarch64-windows"), new File(drive, "windows/system32"), "wxr_bridge.dll");
+            linkLibraries(new File(proton, "oxrwxr"), new File(drive, "oxrwxr"), "openxr_wxr.dll", "openxr_wxr32.dll");
             linkLibraries(vr, new File(drive, "OpenComposite/Runtime/bin"), "vrclient.dll", "vrclient_x64.dll");
             PcvrRuntime.prepare(app, drive);
             prepareRegistry(app, image, container, setup);
@@ -244,51 +254,108 @@ public final class EmbeddedRuntime {
     // A host can update its assets without changing the Android version code.
     // Read the signed APK's ZIP directory so a repeat launch never decompresses
     // an archive just to decide whether to refresh the installed files.
-    private static String profileRevision(Context app) throws IOException {
-        StringBuilder revision = new StringBuilder().append(AppUtils.getVersionCode(app));
-        try (ZipFile apk = new ZipFile(app.getApplicationInfo().sourceDir)) {
-            for (String name : PROFILE) {
-                ZipEntry file = apk.getEntry("assets/" + name);
-                if (file == null) throw new IOException("Missing PC VR component " + name);
-                revision.append('/').append(name).append(':').append(file.getCrc());
-            }
+    private static String revision(ZipFile apk, String... assets) throws IOException {
+        StringBuilder revision = new StringBuilder();
+        for (String name : assets) {
+            ZipEntry file = apk.getEntry("assets/" + name);
+            if (file == null) throw new IOException("Missing PC VR component " + name);
+            revision.append('/').append(name).append(':').append(file.getCrc());
         }
         return revision.toString();
     }
 
-    // Finish all required overlays before handing control to the VR activity.
-    // Only the selected device's DXVK build is installed. VKD3D adds the
-    // separate D3D12 DLLs, so games using either API can share this prefix.
+    // Keep DXVK separate from the fixed profile, including VKD3D's D3D12 DLLs.
+    // Switching games with different preferences only replaces the DXVK files.
     private static void installProfile(Context app, Setup setup, Container container,
-                                       File root, File drive) throws IOException {
+                                       File root, File drive, File proton) throws IOException {
         File windows = new File(drive, "windows");
         File system = new File(windows, "system32");
         File pulse = new File(app.getFilesDir(), "pulseaudio");
-        String revision = profileRevision(app);
-        String installed = container.getExtra("pcvrFiles");
-        if (revision.equals(installed) && profileReady(root, windows, pulse)) return;
-        if (!installed.isEmpty()) {
-            // An interrupted update must not leave the old profile marked ready.
-            container.putExtra("pcvrFiles", null);
+        String profile, dxvk;
+        try (ZipFile apk = new ZipFile(app.getApplicationInfo().sourceDir)) {
+            profile = AppUtils.getVersionCode(app) + revision(apk, PROFILE);
+            dxvk = revision(apk, setup.dxvkAsset);
+        }
+        if (!profile.equals(container.getExtra("pcvrFiles")) || !profileReady(root, windows, pulse, proton)) {
+            invalidate(container, "pcvrFiles");
+            setup.unpack(FEX, system, "FEXCore");
+            setup.unpack(COMMON, root, "the Windows launch helper");
+            setup.unpack(AUDIO, pulse, "the audio driver");
+            setup.unpack(WRAPPER, root, "the Vulkan wrapper");
+            setup.unpack(GRAPHICS, root, "the graphics libraries");
+            setup.unpack(VKD3D, windows, "VKD3D");
+            // The Windows OpenXR DLLs and Wine's bridge form one versioned protocol.
+            // Update them together, independent of the user's prefix or Proton version.
+            setup.unpack(XR, proton, "the OpenXR runtime");
+            setup.check();
+            if (!profileReady(root, windows, pulse, proton))
+                throw new IOException("The installed PC VR files are incomplete. Check free space and try again.");
+            container.putExtra("pcvrFiles", profile);
             container.saveData();
         }
-        setup.unpack(FEX, system, "FEXCore");
-        setup.unpack(COMMON, root, "the Windows launch helper");
-        setup.unpack(AUDIO, pulse, "the audio driver");
-        setup.unpack(WRAPPER, root, "the Vulkan wrapper");
-        setup.unpack(GRAPHICS, root, "the graphics libraries");
-        setup.unpack(DXVK, windows, "DXVK");
-        setup.unpack(VKD3D, windows, "VKD3D");
-        setup.check();
-        if (!profileReady(root, windows, pulse))
-            throw new IOException("The installed PC VR files are incomplete. Check free space and try again.");
-        container.putExtra("pcvrFiles", revision);
+        installDxvk(app, setup, container, windows.toPath(), dxvk);
+    }
+
+    // Persist the invalidation before modifying any live files. If interrupted,
+    // even a launch requesting the previous version will restore a full set.
+    private static void invalidate(Container container, String key) {
+        if (container.getExtra(key).isEmpty()) return;
+        container.putExtra(key, null);
         container.saveData();
     }
 
-    private static boolean profileReady(File root, File windows, File pulse) {
+    private static void installDxvk(Context app, Setup setup, Container container, Path windows,
+                                    String revision) throws IOException {
+        File stage = new File(app.getFilesDir(), "dxvk.install");
+        if (stage.exists() && !FileUtils.delete(stage)) throw new IOException("Cannot clear incomplete DXVK install.");
+        String saved = container.getDXWrapperConfig();
+        KeyValueSet config = new KeyValueSet(saved.isEmpty()
+                ? Container.defaultDXWrapperConfig(setup.dxvk, DefaultVersion.PROTON11_VKD3D) : saved);
+        if (!saved.isEmpty() && revision.equals(container.getExtra("pcvrDxvk")) && setup.dxvk.equals(config.get("version"))
+                && dxvkReady(windows)) return;
+
+        // Inflate and validate both architectures off-prefix so cancellation
+        // or running out of disk space leaves the current selection usable.
+        try {
+            setup.unpack(setup.dxvkAsset, stage, "DXVK");
+            if (!dxvkReady(stage.toPath())) throw new IOException("The bundled DXVK files are incomplete.");
+            setup.check();
+            invalidate(container, "pcvrDxvk");
+            for (String dir : WINDOWS_LIB_DIRS) {
+                for (String dll : DXVK_DLLS) {
+                    Files.move(stage.toPath().resolve(dir).resolve(dll), windows.resolve(dir).resolve(dll),
+                            StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                }
+            }
+            Files.move(stage.toPath().resolve("profile.json"), windows.resolve("profile.json"),
+                    StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            config.put("version", setup.dxvk);
+            container.setDXWrapperConfig(config.toString());
+            container.putExtra("pcvrDxvk", revision);
+            container.saveData();
+        } finally {
+            if (stage.exists()) FileUtils.delete(stage);
+        }
+    }
+
+    private static boolean dxvkReady(Path windows) throws IOException {
+        for (String dir : WINDOWS_LIB_DIRS) {
+            for (String dll : DXVK_DLLS) {
+                Path file = windows.resolve(dir).resolve(dll);
+                // A symlink to the original Wine library is not a DXVK DLL.
+                if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) || Files.size(file) == 0) return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean profileReady(File root, File windows, File pulse, File proton) {
+        for (String name : new String[]{"oxrwxr/openxr_wxr.dll", "oxrwxr/openxr_wxr32.dll",
+                "lib/wine/aarch64-unix/wxr_bridge.so", "lib/wine/i386-windows/wxr_bridge.dll",
+                "lib/wine/aarch64-windows/wxr_bridge.dll"})
+            if (new File(proton, name).length() == 0) return false;
         for (String name : new String[]{"winhandler.exe", "system32/libarm64ecfex.dll", "system32/libwow64fex.dll",
-                "system32/d3d11.dll", "syswow64/d3d11.dll", "system32/d3d12.dll", "syswow64/d3d12.dll"})
+                "system32/d3d12.dll", "syswow64/d3d12.dll"})
             if (new File(windows, name).length() == 0) return false;
         return new File(pulse, "modules/arm64/module-native-protocol-unix.so").length() > 0
                 && new File(pulse, "modules/arm64/module-aaudio-sink.so").length() > 0
@@ -328,12 +395,15 @@ public final class EmbeddedRuntime {
     private static final class Setup implements BooleanSupplier {
         private final AssetManager assets;
         private final IntPredicate progress;
+        private final String dxvk, dxvkAsset;
         private final Map<String, Long> offsets = new HashMap<>();
         private long done, total;
 
-        Setup(AssetManager assets, IntPredicate progress) {
+        Setup(AssetManager assets, IntPredicate progress, String dxvk) {
             this.assets = assets;
             this.progress = progress;
+            this.dxvk = dxvk;
+            this.dxvkAsset = "dxwrapper/dxvk-" + dxvk + ".txz";
         }
 
         @Override public boolean getAsBoolean() {
@@ -362,8 +432,12 @@ public final class EmbeddedRuntime {
 
         InputStream open(String name) throws IOException {
             if (offsets.isEmpty()) {
-                measure(IMAGE, OXR, COMPOSITE, WINE, PREFIX);
-                measure(PROFILE);
+                // DXVK is last. If it's also first, only a switch is needed.
+                if (!name.equals(dxvkAsset)) {
+                    measure(IMAGE, COMPOSITE, WINE, PREFIX);
+                    measure(PROFILE);
+                }
+                measure(dxvkAsset);
             }
             done = offsets.get(name);
             check();

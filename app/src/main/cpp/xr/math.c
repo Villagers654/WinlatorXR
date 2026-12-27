@@ -131,9 +131,9 @@ XrVector3f XrQuaternionfEulerAngles(const XrQuaternionf q)
 XrVector3f XrQuaternionfRotateVector3f(const XrQuaternionf a, const XrVector3f v)
 {
     XrQuaternionf q = {v.x, v.y, v.z, 0.0f};
-    XrQuaternionf aq = XrQuaternionfMultiply(q, a);
+    XrQuaternionf aq = XrQuaternionfMultiply(a, q);
     XrQuaternionf aInv = XrQuaternionfInvert(a);
-    XrQuaternionf aqaInv = XrQuaternionfMultiply(aInv, aq);
+    XrQuaternionf aqaInv = XrQuaternionfMultiply(aq, aInv);
 
     XrVector3f result;
     result.x = aqaInv.x;
@@ -292,8 +292,17 @@ XrPosef
 XrPosef XrPosefMultiply(const XrPosef a, const XrPosef b)
 {
     XrPosef result;
-    result.orientation = XrQuaternionfMultiply(b.orientation, a.orientation);
+    result.orientation = XrQuaternionfMultiply(a.orientation, b.orientation);
     XrVector3f r0 = XrQuaternionfRotateVector3f(a.orientation, b.position);
     result.position = XrVector3fAdd(r0, a.position);
     return result;
+}
+
+XrPosef XrPosefInvert(const XrPosef pose)
+{
+    XrPosef inverse;
+    inverse.orientation = XrQuaternionfInvert(pose.orientation);
+    inverse.position = XrQuaternionfRotateVector3f(inverse.orientation,
+                                                    XrVector3fScalarMultiply(pose.position, -1.0f));
+    return inverse;
 }

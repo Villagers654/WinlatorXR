@@ -28,12 +28,52 @@ import com.winlator.xr.api.XrAPI;
 import com.winlator.xr.api.XrInterface;
 
 import java.util.Vector;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 
 public class XrHaptics {
     private boolean isExternalHapticsRunning = false;
     private final float[] lastVibration = new float[2];
     private final Vector<HapticServiceClient> externalHapticsServiceClients = new Vector<>();
     private final XrInterface.AppInput[] haptics = {XrInterface.AppInput.L_HAPTICS, XrInterface.AppInput.R_HAPTICS};
+
+    // Socket input and emulated mouse clicks can originate off the OpenXR
+    // thread. Keep only the most recent command for each hand until update().
+    private static final class Pulse {
+        final long duration;
+        final float amplitude, frequency;
+
+        Pulse(long duration, float amplitude, float frequency) {
+            this.duration = duration;
+            this.amplitude = amplitude;
+            this.frequency = frequency;
+        }
+    }
+
+    private static final AtomicReferenceArray<Pulse> pending = new AtomicReferenceArray<>(2);
+
+    public static void vibrate(int millis, int hand, float amplitude) {
+        if (hand < 0 || hand >= pending.length() || !Float.isFinite(amplitude) || millis < -1) return;
+        long duration = millis == -1 ? -1L : millis * 1_000_000L;
+        pending.set(hand, new Pulse(duration, Math.min(1.0f, Math.max(0.0f, amplitude)), 150));
+    }
+
+    /** WXR8 uses integer millionths so the guest's numeric locale cannot affect the wire. */
+    public static void receive(String message) {
+        String[] parts = message.split("\\s+");
+        if (parts.length != 5 || !"H".equals(parts[0])) return;
+        try {
+            int mask = Integer.parseInt(parts[1]);
+            int amplitude = Integer.parseInt(parts[2]);
+            long duration = Long.parseLong(parts[3]);
+            long frequency = Long.parseLong(parts[4]);
+            if (mask < 1 || mask > 3 || amplitude < 0 || amplitude > 1_000_000 ||
+                    duration < -1 || frequency < 0) return;
+            Pulse pulse = new Pulse(duration, amplitude / 1_000_000f, frequency / 1_000_000f);
+            for (int hand = 0; hand < pending.length(); hand++) {
+                if ((mask & (1 << hand)) != 0) pending.set(hand, pulse);
+            }
+        } catch (NumberFormatException ignored) {}
+    }
 
     public XrHaptics() {
         Vector<Pair<String, String>> externalHapticsServiceDetails = new Vector<>();
@@ -48,6 +88,7 @@ public class XrHaptics {
     }
 
     public void unload() {
+        for (int i = 0; i < pending.length(); i++) pending.set(i, null);
         try {
             for (HapticServiceClient externalHapticsServiceClient : externalHapticsServiceClients) {
                 externalHapticsServiceClient.stopBinding();
@@ -66,6 +107,14 @@ public class XrHaptics {
         String[] sendEvent = {null, null};
         for (int i = 0; i < haptics.length; i++) {
             XrInterface.AppInput haptic = haptics[i];
+            Pulse pulse = pending.getAndSet(i, null);
+            if (pulse != null) {
+                XrActivity.getInstance().applyHaptic(i, pulse.duration, pulse.amplitude, pulse.frequency);
+                if (pulse.duration != 0 && pulse.amplitude > 0) sendEvent[i] = "pistol_fire";
+                xrAPI.setValue(haptic, 0.0f);
+                lastVibration[i] = 0.0f;
+                continue;
+            }
             float value = xrAPI.getValue(haptic);
             if (value > 0.0f) {
                 // External haptics (scheme from Doom3Quest)
@@ -73,7 +122,7 @@ public class XrHaptics {
                     sendEvent[i] = value > 1 ? "shotgun_fire" : "pistol_fire";
                 }
                 // Controller haptics
-                XrActivity.getInstance().vibrateController(1, i, value);
+                XrActivity.getInstance().applyHaptic(i, 1_000_000L, Math.min(value, 1.0f), 150);
                 xrAPI.setValue(haptic, value - 0.1f);
                 lastVibration[i] = value;
             } else {

@@ -20,6 +20,8 @@
 #pragma once
 
 #include <stdbool.h>
+#include <time.h>
+#define XR_USE_TIMESPEC 1
 
 //#define _DEBUG
 

@@ -18,11 +18,10 @@
  */
 package com.winlator.xr.api;
 
-import android.util.Pair;
-
 import androidx.annotation.NonNull;
 
 import com.winlator.xr.XrActivity;
+import com.winlator.xr.io.XrHaptics;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -30,7 +29,7 @@ import java.nio.ByteOrder;
 /**
  * XrAPI 0.6 with the tracking packet sent as binary instead of text: the same values in the same
  * order, as little-endian floats and ints, so neither side formats or parses numbers every frame.
- * What the Windows app sends back is unchanged.
+ * The WXR8 trailer is outside the counted v7 poses, so older clients ignore it.
  */
 public class XrVersion07 extends XrVersion06 {
 
@@ -38,12 +37,23 @@ public class XrVersion07 extends XrVersion06 {
     private static final byte[] MAGIC = {'W', 'X', 'R', 7};
     private static final int HEADER_BYTES = MAGIC.length + 12 * 4 + 4 * 4;
     private static final int POSE_BYTES = 2 * 4 + 14 * 4;
+    private static final int TRAILER_BYTES = 128;
+
+    @Override
+    public void dataReceived(PortIntent intent, @NonNull String message) {
+        if (intent == PortIntent.HMD_STATE && message.startsWith("H ")) {
+            XrHaptics.receive(message);
+            return;
+        }
+        super.dataReceived(intent, message);
+    }
+
 
     @Override
     public byte[] encodeBinary(@NonNull float[] axes, @NonNull boolean[] buttons, int clientIndex) {
         XrActivity instance = XrActivity.getInstance();
         synchronized (spaces) {
-            ByteBuffer out = ByteBuffer.allocate(HEADER_BYTES + spaces.size() * POSE_BYTES);
+            ByteBuffer out = ByteBuffer.allocate(HEADER_BYTES + spaces.size() * POSE_BYTES + TRAILER_BYTES);
             out.order(ByteOrder.LITTLE_ENDIAN);
             out.put(MAGIC);
             out.putFloat(axes[ControllerAxis.L_THUMBSTICK_X.ordinal()]);
@@ -68,22 +78,10 @@ public class XrVersion07 extends XrVersion06 {
             out.putInt(buttonBits);
 
             out.putInt(spaces.size());
-            for (Pair<Integer, Integer> space : spaces) {
-                out.putInt(space.first);
-                out.putInt(space.second);
-                float[] pose = instance.getPose(space.first, space.second);
-                if (pose.length != 7) pose = new float[7];
-                for (float f : pose) out.putFloat(sane(f));
-                float[] velocity = instance.getPoseVelocity(space.first, space.second);
-                if (velocity.length != 7) velocity = new float[7];
-                for (float f : velocity) out.putFloat(sane(f));
-            }
+            // One snapshot also supplies head-relative eyes before the first
+            // guest space request. No per-pose JNI calls or temporary arrays.
+            instance.writeTracking(out.array(), out.position());
             return out.array();
         }
-    }
-
-    // The text packet could not carry these either: the runtime stopped reading at the first one
-    private static float sane(float value) {
-        return Float.isNaN(value) || Float.isInfinite(value) ? 0 : value;
     }
 }

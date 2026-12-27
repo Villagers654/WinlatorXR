@@ -109,6 +109,14 @@ struct XrRenderer {
 
     XrView* Projections;
     XrPosef InvertedViewPose[2][XrMaxFrameSync + 1];
+    XrViewStateFlags ViewFlags;
+    XrPosef HeadPose;
+    XrPosef EyeInHead[XrMaxNumEyes];
+    XrFovf EyeFov[XrMaxNumEyes][XrMaxFrameSync + 1];
+    bool OpticsValid[XrMaxFrameSync + 1];
+    bool StereoPreview;
+    XrExtent2Df StageBounds;
+    bool RefreshBounds;
     XrVector3f HmdOrientation;
     XrPosef HmdStage;
 };
@@ -117,7 +125,7 @@ void XrRendererInit(struct XrEngine* engine, struct XrRenderer* renderer);
 void XrRendererDestroy(struct XrEngine* engine, struct XrRenderer* renderer);
 
 bool XrRendererInitFrame(struct XrEngine* engine, struct XrRenderer* renderer);
-void XrRendererLockFrame(struct XrEngine* engine, struct XrRenderer* renderer);
+bool XrRendererLockFrame(struct XrEngine* engine, struct XrRenderer* renderer);
 void XrRendererBeginFrame(struct XrRenderer* renderer, int fbo_index);
 void XrRendererEndFrame(struct XrRenderer* renderer);
 void XrRendererFinishFrame(struct XrEngine* engine, struct XrRenderer* renderer);

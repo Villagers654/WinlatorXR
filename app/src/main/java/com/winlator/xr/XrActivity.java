@@ -44,11 +44,13 @@ import com.winlator.cmod.contentdialog.ContentDialog;
 import com.winlator.cmod.core.SessionSettings;
 import com.winlator.cmod.xserver.XKeycode;
 import com.winlator.cmod.XServerDisplayActivity;
+import com.winlator.xr.io.XrHaptics;
 import com.winlator.xr.io.XrInput;
 import com.winlator.xr.io.XrRenderer;
 import com.winlator.xr.ui.XrContentDialog;
 import com.winlator.xr.ui.XrControllerDialog;
 import com.winlator.xr.ui.XrKeyboard;
+import com.winlator.xr.ui.XrStartupDialog;
 import com.winlator.xr.utils.XrDevice;
 import com.winlator.xr.utils.XrEnvironment;
 
@@ -391,7 +393,12 @@ public class XrActivity extends XServerDisplayActivity {
     }
 
     public static boolean getVR() {
-        return isVR && XrRenderer.vrWindowOnTop && XrContentDialog.getFrontInstance() == null;
+        if (!isVR || !XrRenderer.vrWindowOnTop) return false;
+        XrContentDialog top = XrContentDialog.getFrontInstance();
+        // A mirrorless title has no X window to dismiss the startup status.
+        // Allow Direct to import its first frame underneath that status.
+        return top == null || (top instanceof XrStartupDialog && ((XrStartupDialog) top).isStarting()
+                && XrRenderer.isReceivingDirect());
     }
 
     public static float getDistance() {
@@ -459,7 +466,10 @@ public class XrActivity extends XServerDisplayActivity {
     // Controllers
     public native float[] getAxes();
     public native boolean[] getButtons();
-    public native void vibrateController(int duration, int chan, float intensity);
+    public void vibrateController(int duration, int chan, float intensity) {
+        XrHaptics.vibrate(duration, chan, intensity);
+    }
+    public native void applyHaptic(int hand, long duration, float amplitude, float frequency);
 
     // Settings
     public native void nativeSetFoV(float x, float y);
@@ -497,6 +507,8 @@ public class XrActivity extends XServerDisplayActivity {
     // XrAPI
     public native void addLocateSpace(int a, int b);
     public native void clearLocateSpaces();
+    public native void finishSpaceUpdate(boolean stereo);
+    public native void writeTracking(byte[] packet, int offset);
     public native float[] getPose(int a, int b);
     public native float[] getPoseVelocity(int a, int b);
     public native float getDisplayRefreshRate();

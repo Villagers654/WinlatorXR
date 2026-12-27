@@ -74,6 +74,7 @@ public class XrVersion06 extends XrVersion05 {
         // Process reference spaces
         if (idx < parts.length) {
             int count = Integer.parseInt(parts[idx++]);
+            if (count < 0 || count > (parts.length - idx) / 9) return;
             for (int i = 0; i < count; i++) {
                 int space = Integer.parseInt(parts[idx++]);
                 int type = Integer.parseInt(parts[idx++]);
@@ -86,6 +87,7 @@ public class XrVersion06 extends XrVersion05 {
         // Process action spaces
         if (idx < parts.length) {
             int count = Integer.parseInt(parts[idx++]);
+            if (count < 0 || count > (parts.length - idx) / 10) return;
             for (int i = 0; i < count; i++) {
                 int space = Integer.parseInt(parts[idx++]);
                 int type = Integer.parseInt(parts[idx++]);
@@ -101,14 +103,25 @@ public class XrVersion06 extends XrVersion05 {
             synchronized (spaces) {
                 int count = Integer.parseInt(parts[idx++]);
                 if (count < 0 || count > (parts.length - idx) / 2) return;
-                spaces.clear();
-                instance.clearLocateSpaces();
+                int end = idx + 2 * count;
+                boolean stereo = end < parts.length && "WXR8".equals(parts[end]);
+                boolean changed = count != spaces.size();
                 for (int i = 0; i < count; i++) {
                     int a = Integer.parseInt(parts[idx++]);
                     int b = Integer.parseInt(parts[idx++]);
-                    spaces.add(new Pair<>(a, b));
-                    instance.addLocateSpace(a, b);
+                    if (i >= spaces.size()) {
+                        spaces.add(new Pair<>(a, b));
+                    } else if (spaces.get(i).first != a || spaces.get(i).second != b) {
+                        spaces.set(i, new Pair<>(a, b));
+                        changed = true;
+                    }
                 }
+                if (changed) {
+                    while (spaces.size() > count) spaces.remove(spaces.size() - 1);
+                    instance.clearLocateSpaces();
+                    for (Pair<Integer, Integer> pair : spaces) instance.addLocateSpace(pair.first, pair.second);
+                }
+                instance.finishSpaceUpdate(stereo);
             }
         }
     }
@@ -195,6 +208,9 @@ public class XrVersion06 extends XrVersion05 {
         output.qy = Float.parseFloat(parts[idx + 4]);
         output.qz = Float.parseFloat(parts[idx + 5]);
         output.qw = Float.parseFloat(parts[idx + 6]);
+        if (!(Float.isFinite(output.x) && Float.isFinite(output.y) && Float.isFinite(output.z)
+                && Float.isFinite(output.qx) && Float.isFinite(output.qy) && Float.isFinite(output.qz)
+                && Float.isFinite(output.qw))) throw new IllegalArgumentException("Non-finite space pose");
         return output;
     }
 }

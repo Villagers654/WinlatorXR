@@ -50,3 +50,4 @@ XrVector4f XrVector4fMultiplyMatrix4f(const float* m, const XrVector4f* v);
 
 // XrPosef
 XrPosef XrPosefMultiply(const XrPosef a, const XrPosef b);
+XrPosef XrPosefInvert(const XrPosef pose);

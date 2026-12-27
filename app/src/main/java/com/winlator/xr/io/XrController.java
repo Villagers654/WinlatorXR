@@ -61,7 +61,7 @@ public class XrController {
 
     /** Short "shot" pulse on trigger press in lightgun mode, same feel as XrKeyboard's click. */
     private static final int LIGHTGUN_HAPTICS_DURATION = 50;
-    private static final float LIGHTGUN_HAPTICS_INTENSITY = 5;
+    private static final float LIGHTGUN_HAPTICS_INTENSITY = 1.0f;
 
     /** How long both thumbrests have to be held to switch the left stick to a d-pad or back. */
     private static final long DPAD_LOCK_HOLD_MILLIS = 1000;

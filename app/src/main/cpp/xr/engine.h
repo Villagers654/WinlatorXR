@@ -55,6 +55,7 @@ enum XrPlatformFlag
   PLATFORM_EXTENSION_INSTANCE,
   PLATFORM_EXTENSION_PASSTHROUGH,
   PLATFORM_EXTENSION_PERFORMANCE,
+  PLATFORM_EXTENSION_THREAD_SETTINGS,
   PLATFORM_EXTENSION_REFRESHRATE,
   PLATFORM_EXTENSION_LAYER_SETTINGS,
   PLATFORM_EXTENSION_EQUIRECT,
@@ -62,6 +63,7 @@ enum XrPlatformFlag
   PLATFORM_EXTENSION_VISIBILITY_MASK,
   PLATFORM_EXTENSION_PICO_CONTROLLERS,
   PLATFORM_EXTENSION_PICO_ULTRA,
+  PLATFORM_EXTENSION_TIMESPEC,
   PLATFORM_MAX
 };
 
@@ -95,9 +97,10 @@ struct XrEngine {
 
     XrTime PredictedDisplayTime;
     XrDuration PredictedDisplayPeriod;
+    XrBool32 ShouldRender;
+    PFN_xrConvertTimespecTimeToTimeKHR ConvertTime;
 
-    int MainThreadId;
-    int RenderThreadId;
+    bool RefreshRateChecked;
 
     bool PlatformFlag[PLATFORM_MAX];
     bool Initialized;
@@ -107,4 +110,5 @@ XrResult XrEngineInit(struct XrEngine* engine, void* system, const char* name, i
 void XrEngineDestroy(struct XrEngine* engine);
 XrResult XrEngineEnter(struct XrEngine* engine);
 void XrEngineLeave(struct XrEngine* engine);
-void XrEngineWaitForFrame(struct XrEngine* engine);
+bool XrEngineWaitForFrame(struct XrEngine* engine);
+bool XrEnginePredictionLead(const struct XrEngine* engine, XrDuration* lead);

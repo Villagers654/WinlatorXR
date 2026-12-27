@@ -21,7 +21,6 @@
 
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 static bool XrEngineHasExtension(const XrExtensionProperties* available, uint32_t count, const char* name)
 {
@@ -90,10 +89,12 @@ XrResult XrEngineInit(struct XrEngine* engine, void* system, const char* name, i
                     engine->PlatformFlag[PLATFORM_EXTENSION_PASSTHROUGH] = true;
                     extensions[count++] = XR_FB_PASSTHROUGH_EXTENSION_NAME;
                 }
-                if (XrEngineHasExtension(available, available_count, XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME) &&
-                        XrEngineHasExtension(available, available_count, XR_KHR_ANDROID_THREAD_SETTINGS_EXTENSION_NAME)) {
+                if (XrEngineHasExtension(available, available_count, XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME)) {
                     engine->PlatformFlag[PLATFORM_EXTENSION_PERFORMANCE] = true;
                     extensions[count++] = XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME;
+                }
+                if (XrEngineHasExtension(available, available_count, XR_KHR_ANDROID_THREAD_SETTINGS_EXTENSION_NAME)) {
+                    engine->PlatformFlag[PLATFORM_EXTENSION_THREAD_SETTINGS] = true;
                     extensions[count++] = XR_KHR_ANDROID_THREAD_SETTINGS_EXTENSION_NAME;
                 }
                 engine->PlatformFlag[PLATFORM_EXTENSION_REFRESHRATE] = refresh_rate &&
@@ -118,6 +119,10 @@ XrResult XrEngineInit(struct XrEngine* engine, void* system, const char* name, i
                 if (XrEngineHasExtension(available, available_count, XR_KHR_COMPOSITION_LAYER_EQUIRECT2_EXTENSION_NAME)) {
                     engine->PlatformFlag[PLATFORM_EXTENSION_EQUIRECT] = true;
                     extensions[count++] = XR_KHR_COMPOSITION_LAYER_EQUIRECT2_EXTENSION_NAME;
+                }
+                if (XrEngineHasExtension(available, available_count, XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME)) {
+                    engine->PlatformFlag[PLATFORM_EXTENSION_TIMESPEC] = true;
+                    extensions[count++] = XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME;
                 }
                 // The lens-hidden area, passed on to PC VR games so they can skip drawing it
                 if (XrEngineHasExtension(available, available_count, XR_KHR_VISIBILITY_MASK_EXTENSION_NAME)) {
@@ -171,6 +176,12 @@ XrResult XrEngineInit(struct XrEngine* engine, void* system, const char* name, i
         return result;
     }
 
+    engine->ConvertTime = NULL;
+    if (engine->PlatformFlag[PLATFORM_EXTENSION_TIMESPEC]) {
+        xrGetInstanceProcAddr(engine->Instance, "xrConvertTimespecTimeToTimeKHR",
+                              (PFN_xrVoidFunction*)&engine->ConvertTime);
+    }
+
     XrInstanceProperties instance_properties;
     instance_properties.type = XR_TYPE_INSTANCE_PROPERTIES;
     instance_properties.next = NULL;
@@ -208,10 +219,6 @@ XrResult XrEngineInit(struct XrEngine* engine, void* system, const char* name, i
     if (XR_FAILED(result)) return result;
 #endif
 
-#ifdef ANDROID
-
-    engine->MainThreadId = gettid();
-#endif
     engine->Initialized = true;
     return XR_SUCCESS;
 }
@@ -273,6 +280,7 @@ XrResult XrEngineEnter(struct XrEngine* engine)
         ALOGE("Failed to create XR session: %d", (int)result);
         return result;
     }
+    engine->RefreshRateChecked = false;
 
     // Create a space to the first path
     XrReferenceSpaceCreateInfo space_info = {};
@@ -299,7 +307,7 @@ void XrEngineLeave(struct XrEngine* engine)
     }
 }
 
-void XrEngineWaitForFrame(struct XrEngine* engine)
+bool XrEngineWaitForFrame(struct XrEngine* engine)
 {
     XrFrameWaitInfo wait_frame_info = {};
     wait_frame_info.type = XR_TYPE_FRAME_WAIT_INFO;
@@ -309,7 +317,21 @@ void XrEngineWaitForFrame(struct XrEngine* engine)
     frame_state.type = XR_TYPE_FRAME_STATE;
     frame_state.next = NULL;
 
-    OXR(xrWaitFrame(engine->Session, &wait_frame_info, &frame_state));
+    XrResult result = xrWaitFrame(engine->Session, &wait_frame_info, &frame_state);
     engine->PredictedDisplayTime = frame_state.predictedDisplayTime;
     engine->PredictedDisplayPeriod = frame_state.predictedDisplayPeriod;
+    engine->ShouldRender = frame_state.shouldRender;
+    return XR_SUCCEEDED(result);
+}
+
+// The Windows clock need not share the headset runtime's epoch. Compare
+// times in the runtime clock domain, as close to sending the packet as possible.
+bool XrEnginePredictionLead(const struct XrEngine* engine, XrDuration* lead)
+{
+    struct timespec now;
+    XrTime sample;
+    if (!engine->ConvertTime || clock_gettime(CLOCK_MONOTONIC, &now) != 0 ||
+        XR_FAILED(engine->ConvertTime(engine->Instance, &now, &sample))) return false;
+    *lead = engine->PredictedDisplayTime - sample;
+    return true;
 }

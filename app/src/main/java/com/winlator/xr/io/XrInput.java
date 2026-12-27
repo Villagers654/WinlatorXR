@@ -134,7 +134,7 @@ public class XrInput {
 
         // Communication between XR and Windows apps
         updateXrAPI(instance);
-        xrHaptics.update(xrAPI);
+        if (xrAPI != null) xrHaptics.update(xrAPI);
 
         // Android UI input
         boolean blocking = false;
@@ -328,7 +328,7 @@ public class XrInput {
     }
 
     private void updateXrApp(float[] axes, boolean[] buttons) {
-        if (XrActivity.isUDP) {
+        if (XrActivity.isUDP && xrAPI != null) {
             byte[] packet = xrAPI.encodeBinary(axes, buttons, 0);
             if (packet == null) {
                 String data = xrAPI.encode(axes, buttons, 0) + xrAPI.getFlags();
