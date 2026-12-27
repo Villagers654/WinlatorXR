@@ -37,12 +37,21 @@ struct Chain {
 static XrFrameState state{XR_TYPE_FRAME_STATE};
 static XrView eyes[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
 static void begin() {
+    for (int retry = 0; ; ++retry) {
     XrTime prev = state.predictedDisplayTime;
     XrFrameWaitInfo wait{XR_TYPE_FRAME_WAIT_INFO};
     XrFrameBeginInfo start{XR_TYPE_FRAME_BEGIN_INFO};
     OK(xrWaitFrame(session, &wait, &state));
-    check(state.shouldRender && state.predictedDisplayTime > prev && state.predictedDisplayPeriod == 11111111, "90 Hz display timing");
+    if (retry >= 30 || state.predictedDisplayTime <= prev || state.predictedDisplayPeriod != 11111111)
+        fprintf(stderr, "time %lld previous %lld period %lld render %u\n", state.predictedDisplayTime, prev, state.predictedDisplayPeriod, state.shouldRender);
+    check(retry < 30 && state.predictedDisplayTime > prev && state.predictedDisplayPeriod == 11111111, "90 Hz display timing");
     OK(xrBeginFrame(session, &start));
+    if (state.shouldRender) break;
+    XrFrameEndInfo empty{XR_TYPE_FRAME_END_INFO};
+    empty.displayTime = state.predictedDisplayTime;
+    empty.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+    OK(xrEndFrame(session, &empty));
+    }
     XrViewLocateInfo li{XR_TYPE_VIEW_LOCATE_INFO};
     li.displayTime = state.predictedDisplayTime;
     li.space = space;

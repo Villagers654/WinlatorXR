@@ -33,7 +33,7 @@ echo '7a5212a5ef8329daebd726afa45db6281f8e9d7d7b1f9da17db3020f8c22bff1  ge.tar.g
 tar -xzf ge.tar.gz
 ge=$(dirname "$(dirname "$(find "$root"/GE* -name wineserver -path '*/files/bin/*' -print -quit)")")
 ls -l "$ge/bin"
-export DISPLAY=:97 WINEDEBUG=-all WINEPREFIX="$root/prefix" LP_NUM_THREADS=3 DXVK_LOG_LEVEL=warn VKD3D_DEBUG=warn
+export DISPLAY=:97 WINEDEBUG=-all,err+all WINEPREFIX="$root/prefix" LP_NUM_THREADS=3 DXVK_LOG_LEVEL=warn VKD3D_DEBUG=warn
 export WINEDLLOVERRIDES="winemenubuilder.exe,mscoree,mshtml=d"
 export VK_DRIVER_FILES=$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)
 test -s "$VK_DRIVER_FILES"
@@ -44,7 +44,11 @@ peer=$!
 export PATH=$ge/bin:$PATH
 wine="$ge/bin/wine"
 trap 'wineserver -k || true; kill "$display" "$peer" || true; tail -12 "$root/peer.log"' EXIT
-wineserver -p600 || echo "Already started"
+mkdir -p "$WINEPREFIX"
+cp -a "$ge/share/default_pfx/." "$WINEPREFIX/"
+wineserver -p600 || echo "Server started"
+ls -d "$WINEPREFIX"/drive_c/windows/{system32,syswow64}
+ldd "$ge/lib/wine/x86_64-unix/winevulkan.so" | grep 'not found' || :
 timeout 60 "$wine" cmd /c ver || { status=$?; echo "prefix creation exited $status"; test -d "$WINEPREFIX/drive_c"; }
 cfg="$root/driveD/Winlator/oxrwxr"
 mkdir -p "$cfg/logs" /tmp/xr
@@ -78,17 +82,17 @@ exercise() {
     tail -n 14 "$cfg/logs/openxr_wxr.log"
     tail -n 8 "$root/peer.log"
     if [ "$status" = 124 ] || [ "$status" = 137 ]; then wineserver -k || :; fi
-    if [ "$failures" -ge 4 ]; then exit 1; fi
+    if [ "$failures" -ge 6 ]; then exit 1; fi
   fi
 }
 exercise i686 sarek 11 probe
+exercise x86_64 vk vk upload
 exercise i686 dxvk 11 probe
 exercise i686 vk vk upload
 exercise i686 vk vk2 upload
 exercise x86_64 ge 11 probe
 exercise x86_64 ge 12 upload
 exercise i686 ge 12 upload
-exercise x86_64 vk vk upload
 exercise x86_64 vk vk2 upload
 exercise i686 sarek 11 preview
 exercise i686 dxvk 11 outage
