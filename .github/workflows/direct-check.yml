@@ -66,14 +66,6 @@ jobs:
         id: drivers
         if: always()
         run: bash check/drivers.sh
-      - uses: actions/setup-java@v5
-        if: always()
-        with:
-          distribution: temurin
-          java-version: 21
-      - name: Compile Android game activity and installer
-        if: always()
-        run: |
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;37.0.0'
-          chmod +x gradlew
-          ./gradlew --no-daemon --no-configuration-cache --max-workers=2 :app:compileReleaseJavaWithJavac
+      - name: Exercise the i386 and x86-64 DLLs with Wine and software Vulkan
+        if: always() && steps.guests.outcome == 'success' && steps.drivers.outcome == 'success'
+        run: bash check/run.sh
