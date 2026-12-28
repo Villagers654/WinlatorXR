@@ -60,6 +60,7 @@ public class MITSHMExtension implements Extension {
             outputStream.writeShort((short)0);
             outputStream.writeShort((short)0);
             outputStream.writeByte((byte)0);
+            outputStream.writePad(15); // XCB waits for the full 32-byte ShmQueryVersion reply.
         }
     }
 

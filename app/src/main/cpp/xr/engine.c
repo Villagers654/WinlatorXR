@@ -66,6 +66,7 @@ XrResult XrEngineInit(struct XrEngine* engine, void* system, const char* name, i
     // Only request advertised features and guard their later use with the same flags.
     bool android_instance = engine->PlatformFlag[PLATFORM_EXTENSION_INSTANCE];
     bool refresh_rate = engine->PlatformFlag[PLATFORM_EXTENSION_REFRESHRATE];
+    bool convert_time = false;
     // A new instance can advertise a different set after a restart.
     for (int i = PLATFORM_EXTENSION_INSTANCE; i < PLATFORM_MAX; ++i)
         engine->PlatformFlag[i] = false;
@@ -77,6 +78,13 @@ XrResult XrEngineInit(struct XrEngine* engine, void* system, const char* name, i
                 available[i].type = XR_TYPE_EXTENSION_PROPERTIES;
             }
             if (xrEnumerateInstanceExtensionProperties(NULL, available_count, &available_count, available) == XR_SUCCESS) {
+                convert_time = XrEngineHasExtension(available, available_count, XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME);
+                if (convert_time)
+                    extensions[count++] = XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME;
+                if (XrEngineHasExtension(available, available_count, XR_EXT_LOCAL_FLOOR_EXTENSION_NAME)) {
+                    engine->PlatformFlag[PLATFORM_EXTENSION_LOCAL_FLOOR] = true;
+                    extensions[count++] = XR_EXT_LOCAL_FLOOR_EXTENSION_NAME;
+                }
                 if (XrEngineHasExtension(available, available_count, XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME)) {
                     engine->PlatformFlag[PLATFORM_EXTENSION_CYLINDER] = true;
                     extensions[count++] = XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME;
@@ -169,6 +177,13 @@ XrResult XrEngineInit(struct XrEngine* engine, void* system, const char* name, i
     {
         ALOGE("Failed to create XR instance: %d", (int)result);
         return result;
+    }
+
+    engine->ConvertTimeToTimespec = NULL;
+    if (convert_time) {
+        PFN_xrVoidFunction convert = NULL;
+        if (xrGetInstanceProcAddr(engine->Instance, "xrConvertTimeToTimespecTimeKHR", &convert) == XR_SUCCESS)
+            engine->ConvertTimeToTimespec = (PFN_xrConvertTimeToTimespecTimeKHR)convert;
     }
 
     XrInstanceProperties instance_properties;
@@ -274,12 +289,31 @@ XrResult XrEngineEnter(struct XrEngine* engine)
         return result;
     }
 
-    // Create a space to the first path
-    XrReferenceSpaceCreateInfo space_info = {};
-    space_info.type = XR_TYPE_REFERENCE_SPACE_CREATE_INFO;
+    // VIEW and LOCAL are mandatory. The runtime updates the origin of these
+    // spaces at a recenter's changeTime, so their handles last for the session.
+    XrReferenceSpaceCreateInfo space_info = {XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
     space_info.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
     space_info.poseInReferenceSpace.orientation.w = 1.0f;
-    return xrCreateReferenceSpace(engine->Session, &space_info, &engine->HeadSpace);
+    result = xrCreateReferenceSpace(engine->Session, &space_info, &engine->HeadSpace);
+    if (result != XR_SUCCESS) return result;
+    space_info.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
+    result = xrCreateReferenceSpace(engine->Session, &space_info, &engine->CurrentSpace);
+    if (result != XR_SUCCESS) return result;
+
+    // A device may expose STAGE but refuse to create it without a boundary.
+    // Keep standing games usable with a local floor, or LOCAL as a last resort.
+    engine->FloorType = XR_REFERENCE_SPACE_TYPE_LOCAL;
+    space_info.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_STAGE;
+    if (xrCreateReferenceSpace(engine->Session, &space_info, &engine->FloorSpace) == XR_SUCCESS)
+        engine->FloorType = XR_REFERENCE_SPACE_TYPE_STAGE;
+    else if (engine->PlatformFlag[PLATFORM_EXTENSION_LOCAL_FLOOR])
+    {
+        space_info.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR_EXT;
+        if (xrCreateReferenceSpace(engine->Session, &space_info, &engine->FloorSpace) == XR_SUCCESS)
+            engine->FloorType = XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR_EXT;
+    }
+    if (engine->FloorType == XR_REFERENCE_SPACE_TYPE_LOCAL) engine->FloorSpace = XR_NULL_HANDLE;
+    return XR_SUCCESS;
 }
 
 void XrEngineLeave(struct XrEngine* engine)
@@ -287,19 +321,17 @@ void XrEngineLeave(struct XrEngine* engine)
     if (engine->Session)
     {
         if (engine->HeadSpace != XR_NULL_HANDLE) OXR(xrDestroySpace(engine->HeadSpace));
-        // StageSpace is optional.
-        if (engine->StageSpace != XR_NULL_HANDLE)
-        {
-            OXR(xrDestroySpace(engine->StageSpace));
-        }
-        if (engine->FakeSpace != XR_NULL_HANDLE) OXR(xrDestroySpace(engine->FakeSpace));
+        if (engine->FloorSpace != XR_NULL_HANDLE) OXR(xrDestroySpace(engine->FloorSpace));
+        if (engine->CurrentSpace != XR_NULL_HANDLE) OXR(xrDestroySpace(engine->CurrentSpace));
+        engine->HeadSpace = XR_NULL_HANDLE;
+        engine->FloorSpace = XR_NULL_HANDLE;
         engine->CurrentSpace = XR_NULL_HANDLE;
         OXR(xrDestroySession(engine->Session));
         engine->Session = XR_NULL_HANDLE;
     }
 }
 
-void XrEngineWaitForFrame(struct XrEngine* engine)
+bool XrEngineWaitForFrame(struct XrEngine* engine)
 {
     XrFrameWaitInfo wait_frame_info = {};
     wait_frame_info.type = XR_TYPE_FRAME_WAIT_INFO;
@@ -309,7 +341,11 @@ void XrEngineWaitForFrame(struct XrEngine* engine)
     frame_state.type = XR_TYPE_FRAME_STATE;
     frame_state.next = NULL;
 
-    OXR(xrWaitFrame(engine->Session, &wait_frame_info, &frame_state));
+    XrResult result;
+    OXR(result = xrWaitFrame(engine->Session, &wait_frame_info, &frame_state));
+    if (XR_FAILED(result)) return false;
     engine->PredictedDisplayTime = frame_state.predictedDisplayTime;
     engine->PredictedDisplayPeriod = frame_state.predictedDisplayPeriod;
+    engine->ShouldRender = frame_state.shouldRender;
+    return true;
 }

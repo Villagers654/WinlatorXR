@@ -54,6 +54,16 @@ public final class BionicProgramLauncherComponent extends EnvironmentComponent {
         process = null;
     }
 
+    // Do not hold the component lock while waiting. stop() must be able to
+    // destroy the child and a deliberate shutdown is not a launch failure.
+    public int waitForExit() throws InterruptedException {
+        Process child;
+        synchronized (this) { child = process; }
+        if (child == null) return 0;
+        int status = child.waitFor();
+        synchronized (this) { return child == process ? status : 0; }
+    }
+
     private Process execGuestProgram() {
         File padDir = new File(environment.getImageFs().getRootDir(), "tmp");
         // Get the number of enabled players directly from ControllerManager.

@@ -34,6 +34,7 @@
 #include <GLES2/gl2ext.h>
 #include <android/hardware_buffer.h>
 #include <android/log.h>
+#include <errno.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -47,26 +48,41 @@
 
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "WxrDirect", __VA_ARGS__)
 
-#define MAX_BUFFERS 128
-#define FRAME_TIMEOUT_MS 5000.0  /* no frame for this long and the caller's own layer returns */
+#define MAX_BUFFERS (WXR_DIRECT_MAX_SLOTS * WXR_DIRECT_MAX_LAYERS)
+#define FRAME_TIMEOUT_MS 5000  /* no frame for this long and the caller's own layer returns */
+#define LISTEN_RETRY_MS 125
+#define LISTEN_MAX_RETRY_MS 2000
 
-/* Filled by the socket thread; the GL half is created and destroyed only on the
- * render thread. Entries of an older generation are released there too. */
+/* Socket ownership ends on release or reconnect. Only the render thread
+ * can dispose of an EGL import, so those go into a separate retire list. */
 static struct buffer {
-    uint32_t slot, layer, generation;
+    uint32_t slot, layer;
+    uint32_t width, height, stride;
+    bool upload, cached, handback;
+    int read_fence;  /* last GLES use of this hardware buffer, -1 idle, -2 failed */
     AHardwareBuffer* buffer;
     EGLImageKHR image;
     GLuint texture, fbo;
-} g_buffers[MAX_BUFFERS];
-static int g_buffer_count;
-static uint32_t g_generation;
+} g_buffers[MAX_BUFFERS], g_retired[MAX_BUFFERS];
+static int g_buffer_count, g_retired_count;
+static uint8_t* g_pixels;
+static size_t g_pixel_capacity;
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_connection = -1;
+static bool g_rejected;
+static unsigned g_recovery_ms = FRAME_TIMEOUT_MS;
 static struct wxr_direct_frame g_frame;
 static int g_frame_fds[WXR_DIRECT_MAX_FDS];
 static int g_frame_fd_count;
 static bool g_has_frame;
-static double g_frame_time;
+static double g_frame_time, g_rate_start, g_unshown_since, g_last_attempt;
+static float g_fps;
+static int g_rate_frames;
+
+/* The swapchain copies can be resubmitted until a newer frame replaces them. */
+static struct wxr_direct_frame g_shown;
+static bool g_shown_valid, g_displayed;
 
 static XrSpace (*g_resolve_space)(uint64_t);
 
@@ -84,76 +100,140 @@ static void drop_frame_locked(void)
     g_has_frame = false;
 }
 
-static void reset(void)
+static bool uses_layer(const struct wxr_direct_frame* frame, const struct buffer* b)
+{
+    for (uint32_t v = 0; v < frame->view_count; v++)
+        if (frame->views[v].slot == b->slot && frame->views[v].layer == b->layer) return true;
+    for (uint32_t q = 0; q < frame->quad_count; q++)
+        if (frame->quads[q].slot == b->slot && frame->quads[q].layer == b->layer) return true;
+    return false;
+}
+
+static void retire_locked(int index)
+{
+    struct buffer* b = &g_buffers[index];
+    if (g_has_frame && uses_layer(&g_frame, b)) drop_frame_locked();
+    if (g_shown_valid && uses_layer(&g_shown, b)) g_shown_valid = g_displayed = false;
+    if (b->read_fence >= 0) close(b->read_fence);
+    /* At most MAX_BUFFERS can have imports: collect_locked drains this
+     * list under the same lock before creating any new ones. */
+    if (b->fbo) g_retired[g_retired_count++] = *b;
+    else AHardwareBuffer_release(b->buffer);
+    *b = g_buffers[--g_buffer_count];
+}
+
+static void clear_stream_locked(void)
+{
+    drop_frame_locked();
+    g_frame_time = g_rate_start = g_unshown_since = g_last_attempt = 0;
+    g_rate_frames = 0;
+    g_fps = 0;
+    g_shown_valid = g_displayed = false;
+}
+
+/* A queued packet alone does not mean the receiver can display it. Wake
+ * the listener to retire this stream and make the guest resume preview.
+ * Only the listener closes the fd, after removing it under g_lock. */
+static void reject_locked(void)
+{
+    if (g_rejected) return;
+    g_rejected = true;
+    if (g_connection >= 0) shutdown(g_connection, SHUT_RDWR);
+}
+
+static unsigned reset(void)
+{
+    unsigned delay = 0;
+    pthread_mutex_lock(&g_lock);
+    g_connection = -1;
+    free(g_pixels);
+    g_pixels = NULL;
+    g_pixel_capacity = 0;
+    if (g_rejected) {
+        delay = g_recovery_ms;
+        if (g_recovery_ms < 4 * FRAME_TIMEOUT_MS) g_recovery_ms *= 2;
+        g_rejected = false;
+    }
+    clear_stream_locked();
+    while (g_buffer_count) retire_locked(g_buffer_count - 1);
+    pthread_mutex_unlock(&g_lock);
+    return delay;
+}
+
+static void release_slot(uint32_t slot)
 {
     pthread_mutex_lock(&g_lock);
-    drop_frame_locked();
-    g_frame_time = 0;
-    g_generation++;  /* the render thread releases the old buffers */
+    for (int i = g_buffer_count - 1; i >= 0; i--)
+        if (g_buffers[i].slot == slot) retire_locked(i);
+    if (!g_buffer_count) clear_stream_locked();
     pthread_mutex_unlock(&g_lock);
 }
 
-static void add_buffer(const struct wxr_direct_buffer* msg, AHardwareBuffer* buffer)
+static bool add_buffer(const struct wxr_direct_buffer* msg, AHardwareBuffer* buffer, bool handback)
 {
     pthread_mutex_lock(&g_lock);
-    if (g_buffer_count < MAX_BUFFERS) {
+    for (int i = 0; i < g_buffer_count; i++) {
+        if (g_buffers[i].slot != msg->slot || g_buffers[i].layer != msg->layer) continue;
+        retire_locked(i);  /* a fresh buffer after reconnect */
+        break;
+    }
+    bool ok = g_buffer_count < MAX_BUFFERS;
+    if (ok) {
         struct buffer* b = &g_buffers[g_buffer_count++];
-        memset(b, 0, sizeof(*b));
-        b->slot = msg->slot;
-        b->layer = msg->layer;
-        b->generation = g_generation;
-        b->buffer = buffer;
-    } else {
-        AHardwareBuffer_release(buffer);
+        *b = (struct buffer){ .slot = msg->slot, .layer = msg->layer, .buffer = buffer,
+                             .width = msg->width, .height = msg->height, .read_fence = -1,
+                             .upload = msg->header.type == WXR_DIRECT_UPLOAD_BUFFER, .handback = handback };
     }
     pthread_mutex_unlock(&g_lock);
+    return ok;
 }
 
-/* How long after arrival the copy's sync fd signals: the bridge sends the frame
- * before its copy has finished, so this is what the app would wait for. */
-static double copy_wait_ms(int fd)
+static bool wait_fd(int fd, int timeout)
 {
     struct pollfd p = { fd, POLLIN, 0 };
-    double start = now_ms();
-    return poll(&p, 1, 100) == 1 ? now_ms() - start : -1.0;
+    bool ready = poll(&p, 1, timeout) == 1 && (p.revents & POLLIN);
+    close(fd);
+    return ready;
 }
 
-static float g_fps;  /* frames received per second, for the XR FPS panel */
+/* A writer can immediately supersede a pending frame, even when XR
+ * is paused. If GLES already read the layer, wait only for its copy. */
+static bool acquire_layer(const struct wxr_direct_access* msg)
+{
+    int fence = -1;
+    bool found = false;
+    pthread_mutex_lock(&g_lock);
+    for (int i = 0; i < g_buffer_count; i++) {
+        struct buffer* b = &g_buffers[i];
+        if (b->slot != msg->slot || b->layer != msg->layer) continue;
+        if (g_has_frame && uses_layer(&g_frame, b)) drop_frame_locked();
+        b->cached = false;
+        fence = b->read_fence;
+        b->read_fence = -1;
+        found = true;
+        break;
+    }
+    pthread_mutex_unlock(&g_lock);
+    return found && (fence == -1 || (fence >= 0 && wait_fd(fence, 25)));
+}
 
 static void on_frame(const struct wxr_direct_frame* msg, const int* fds, int fd_count)
 {
-    static uint64_t frames;
-    static double window_start;
-    static double rate_start;
-    static int rate_frames;
-    double now = now_ms();
-
-    rate_frames++;
-    if (now - rate_start >= 1000.0) {
-        if (rate_start > 0) g_fps = (float)(rate_frames * 1000.0 / (now - rate_start));
-        rate_frames = 0;
-        rate_start = now;
-    }
-
-    if (++frames == 1) window_start = now_ms();
-    if (frames % 300 == 0) {
-        double elapsed = now_ms() - window_start;
-        const struct wxr_direct_view* v = &msg->views[0];
-        LOG("frame %llu: %.1f fps received, %u view(s), %u quad(s), copy done %.2f ms after arrival; "
-            "view 0 slot %u layer %u rect %dx%d, pos %.3f %.3f %.3f, fov %.3f %.3f %.3f %.3f",
-            (unsigned long long)msg->frame, 300000.0 / elapsed, msg->view_count, msg->quad_count,
-            fd_count ? copy_wait_ms(fds[0]) : -1.0, v->slot, v->layer, v->rect[2], v->rect[3],
-            v->position[0], v->position[1], v->position[2], v->fov[0], v->fov[1], v->fov[2], v->fov[3]);
-        window_start = now_ms();
-    }
-
     pthread_mutex_lock(&g_lock);
-    drop_frame_locked();  /* a frame the render thread never took is simply replaced */
+    double now = now_ms();
+    if (now - g_frame_time >= FRAME_TIMEOUT_MS) clear_stream_locked();
+    else drop_frame_locked();
     g_frame = *msg;
     memcpy(g_frame_fds, fds, sizeof(int) * fd_count);
     g_frame_fd_count = fd_count;
     g_has_frame = true;
-    g_frame_time = now_ms();
+    g_frame_time = now;
+    g_rate_frames++;
+    if (g_frame_time - g_rate_start >= 1000.0) {
+        if (g_rate_start > 0) g_fps = (float)(g_rate_frames * 1000.0 / (g_frame_time - g_rate_start));
+        g_rate_frames = 0;
+        g_rate_start = g_frame_time;
+    }
     pthread_mutex_unlock(&g_lock);
 }
 
@@ -163,10 +243,15 @@ static void serve(int conn)
         struct wxr_direct_header header;
         struct wxr_direct_hello hello;
         struct wxr_direct_buffer buffer;
+        struct wxr_direct_access access;
         struct wxr_direct_frame frame;
     } msg;
     char control[CMSG_SPACE(sizeof(int) * WXR_DIRECT_MAX_FDS)];
+    uint32_t version = 0;
 
+    pthread_mutex_lock(&g_lock);
+    g_connection = conn;
+    pthread_mutex_unlock(&g_lock);
     for (;;) {
         struct iovec iov = { &msg, sizeof(msg) };
         struct msghdr hdr = { 0 };
@@ -178,7 +263,12 @@ static void serve(int conn)
         hdr.msg_control = control;
         hdr.msg_controllen = sizeof(control);
         size = recvmsg(conn, &hdr, MSG_CMSG_CLOEXEC);
-        if (size <= 0) return;
+        if (size < 0) {
+            if (errno == EINTR) continue;
+            LOG("Direct receive failed: %s", strerror(errno));
+            return;
+        }
+        if (!size && !hdr.msg_controllen) return;
 
         for (struct cmsghdr* c = CMSG_FIRSTHDR(&hdr); c; c = CMSG_NXTHDR(&hdr, c)) {
             if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
@@ -191,43 +281,82 @@ static void serve(int conn)
             }
         }
 
-        if (size < (ssize_t)sizeof(msg.header) || msg.header.size != (uint32_t)size) {
-            LOG("malformed message (%zd bytes), dropping the connection", size);
-            for (int i = 0; i < fd_count; i++) close(fds[i]);
-            return;
-        }
+        if ((hdr.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) || size < (ssize_t)sizeof(msg.header) ||
+            msg.header.size != (uint32_t)size || (!version && msg.header.type != WXR_DIRECT_HELLO) ||
+            (version == 2 && msg.header.type > WXR_DIRECT_FRAME) ||
+            (fd_count && msg.header.type != WXR_DIRECT_FRAME)) goto invalid;
 
         switch (msg.header.type) {
         case WXR_DIRECT_HELLO:
-            LOG("bridge connected: pid %u, protocol %u", msg.hello.pid, msg.hello.version);
-            if (msg.hello.version != WXR_DIRECT_VERSION) {
-                LOG("protocol mismatch, this app speaks %d", WXR_DIRECT_VERSION);
-                return;
-            }
+            if (version || size != sizeof(msg.hello)) goto invalid;
+            version = msg.hello.version;
+            LOG("bridge connected: pid %u, protocol %u", msg.hello.pid, version);
+            if (version != 2 && version != WXR_DIRECT_VERSION) goto invalid;
             break;
+        case WXR_DIRECT_UPLOAD_BUFFER:
         case WXR_DIRECT_BUFFER: {
             AHardwareBuffer* buffer = NULL;
             AHardwareBuffer_Desc desc;
-            if (AHardwareBuffer_recvHandleFromUnixSocket(conn, &buffer) || !buffer) {
-                LOG("slot %u layer %u: buffer handle did not arrive", msg.buffer.slot, msg.buffer.layer);
-                return;
+            if (size != sizeof(msg.buffer) || msg.buffer.layer >= WXR_DIRECT_MAX_LAYERS ||
+                !msg.buffer.width || !msg.buffer.height || msg.buffer.width > WXR_DIRECT_MAX_DIMENSION ||
+                msg.buffer.height > WXR_DIRECT_MAX_DIMENSION)
+                goto invalid;
+            struct pollfd p = { conn, POLLIN, 0 };
+            int result;
+            do result = poll(&p, 1, FRAME_TIMEOUT_MS); while (result < 0 && errno == EINTR);
+            if (result < 0 || (p.revents & (POLLHUP | POLLERR | POLLNVAL))) return;
+            if (!result) {
+                LOG("slot %u layer %u: hardware buffer transfer timed out", msg.buffer.slot, msg.buffer.layer);
+                goto unavailable;
+            }
+            result = AHardwareBuffer_recvHandleFromUnixSocket(conn, &buffer);
+            if (result || !buffer) {
+                if (buffer) AHardwareBuffer_release(buffer);
+                LOG("slot %u layer %u: missing hardware buffer, receive status %d",
+                    msg.buffer.slot, msg.buffer.layer, result);
+                goto unavailable;
             }
             AHardwareBuffer_describe(buffer, &desc);
-            LOG("slot %u layer %u: buffer %ux%u format %u usage 0x%llx",
-                msg.buffer.slot, msg.buffer.layer, desc.width, desc.height, desc.format,
-                (unsigned long long)desc.usage);
-            add_buffer(&msg.buffer, buffer);
+            if (desc.width != msg.buffer.width || desc.height != msg.buffer.height ||
+                !add_buffer(&msg.buffer, buffer, version >= 3)) {
+                LOG("slot %u layer %u: cannot register %ux%u hardware buffer, expected %ux%u",
+                    msg.buffer.slot, msg.buffer.layer, desc.width, desc.height, msg.buffer.width, msg.buffer.height);
+                AHardwareBuffer_release(buffer);
+                goto unavailable;
+            }
             break;
         }
+        case WXR_DIRECT_ACQUIRE: {
+            if (size != sizeof(msg.access)) goto invalid;
+            uint8_t ready = acquire_layer(&msg.access);
+            if (send(conn, &ready, 1, MSG_NOSIGNAL | MSG_DONTWAIT) != 1 || !ready) return;
+            break;
+        }
+        case WXR_DIRECT_RELEASE:
+            if (size != sizeof(msg.access)) goto invalid;
+            release_slot(msg.access.slot);
+            break;
+        case WXR_DIRECT_READY_FRAME:
         case WXR_DIRECT_FRAME:
-            on_frame(&msg.frame, fds, fd_count);
-            fd_count = 0;  /* on_frame keeps them */
+            if (size != sizeof(msg.frame) || msg.frame.view_count > WXR_DIRECT_MAX_VIEWS ||
+                msg.frame.quad_count > WXR_DIRECT_MAX_QUADS) goto invalid;
+            on_frame(&msg.frame, fds, fd_count);  /* transfers fd ownership */
             break;
         default:
-            LOG("unknown message type %u", msg.header.type);
-            break;
+            goto invalid;
         }
+        continue;
+
+unavailable:
+        pthread_mutex_lock(&g_lock);
+        reject_locked();
+        pthread_mutex_unlock(&g_lock);
+        return;
+
+invalid:
+        LOG("malformed Direct message (%zd bytes), dropping connection", size);
         for (int i = 0; i < fd_count; i++) close(fds[i]);
+        return;
     }
 }
 
@@ -235,25 +364,40 @@ static void* listen_thread(void* unused)
 {
     struct sockaddr_un addr = { 0 };
     socklen_t length = offsetof(struct sockaddr_un, sun_path) + 1 + strlen(WXR_DIRECT_SOCKET);
-    int server = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    unsigned retry = LISTEN_RETRY_MS;
 
     (void)unused;
     addr.sun_family = AF_UNIX;
     memcpy(addr.sun_path + 1, WXR_DIRECT_SOCKET, strlen(WXR_DIRECT_SOCKET));  /* sun_path[0] = 0: abstract */
-    if (server < 0 || bind(server, (struct sockaddr*)&addr, length) || listen(server, 1)) {
-        LOG("cannot listen on @%s", WXR_DIRECT_SOCKET);
-        if (server >= 0) close(server);
-        return NULL;
-    }
-    LOG("listening on @%s", WXR_DIRECT_SOCKET);
-
     for (;;) {
-        int conn = accept4(server, NULL, NULL, SOCK_CLOEXEC);
-        if (conn < 0) continue;
-        serve(conn);
-        close(conn);
-        reset();  /* a new game process sends its buffers again */
-        LOG("bridge disconnected");
+        int server = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+        unsigned cooldown = 0;
+        if (server < 0 || bind(server, (struct sockaddr*)&addr, length) || listen(server, 1)) {
+            LOG("cannot listen on @%s: %s, retrying in %u ms", WXR_DIRECT_SOCKET, strerror(errno), retry);
+        } else {
+            LOG("listening on @%s", WXR_DIRECT_SOCKET);
+            while (!cooldown) {
+                int conn = accept4(server, NULL, NULL, SOCK_CLOEXEC);
+                if (conn < 0) {
+                    if (errno == EINTR) continue;
+                    LOG("Direct accept failed: %s, retrying in %u ms", strerror(errno), retry);
+                    break;
+                }
+                retry = LISTEN_RETRY_MS;
+                serve(conn);
+                cooldown = reset();
+                close(conn);
+                LOG("bridge disconnected");
+            }
+        }
+        if (server >= 0) close(server);
+        /* Keep the socket unavailable long enough for preview to take
+         * over. Repeated import failures back off until a layer works. */
+        if (cooldown) LOG("Direct display unavailable, retrying in %u ms", cooldown);
+        unsigned ms = cooldown ? cooldown : retry;
+        struct timespec remaining = { ms / 1000, (long)(ms % 1000) * 1000000 };
+        while (nanosleep(&remaining, &remaining) && errno == EINTR) {}
+        if (!cooldown && retry < LISTEN_MAX_RETRY_MS) retry *= 2;
     }
     return NULL;
 }
@@ -263,9 +407,15 @@ void XrDirectStart(void)
     static bool started;
     pthread_t thread;
 
-    if (started) return;
-    started = true;
-    if (!pthread_create(&thread, NULL, listen_thread, NULL)) pthread_detach(thread);
+    pthread_mutex_lock(&g_lock);
+    if (!started) {
+        int result = pthread_create(&thread, NULL, listen_thread, NULL);
+        if (!result) {
+            pthread_detach(thread);
+            started = true;
+        } else LOG("cannot start Direct listener: %s", strerror(result));
+    }
+    pthread_mutex_unlock(&g_lock);
 }
 
 void XrDirectSetSpaceResolver(XrSpace (*resolve)(uint64_t id))
@@ -282,14 +432,13 @@ static PFNGLEGLIMAGETARGETTEXTURE2DOESPROC p_glEGLImageTargetTexture2DOES;
 static PFNEGLCREATESYNCKHRPROC p_eglCreateSyncKHR;
 static PFNEGLWAITSYNCKHRPROC p_eglWaitSyncKHR;
 static PFNEGLDESTROYSYNCKHRPROC p_eglDestroySyncKHR;
+static PFNEGLDUPNATIVEFENCEFDANDROIDPROC p_eglDupNativeFenceFDANDROID;
 
 /* The eyes as last copied: resubmitted every frame until the game sends the next. */
 static struct XrFramebuffer g_eyes[WXR_DIRECT_MAX_VIEWS];
 static int g_eye_width, g_eye_height;
 static struct XrFramebuffer g_quads[WXR_DIRECT_MAX_QUADS];
 static int g_quad_width[WXR_DIRECT_MAX_QUADS], g_quad_height[WXR_DIRECT_MAX_QUADS];
-static struct wxr_direct_frame g_shown;
-static bool g_shown_valid;
 bool XrDirectOpaqueEyes;
 int XrDirectKeyMode;
 float XrDirectKeyThreshold;
@@ -430,7 +579,7 @@ static void key_copy(int width, int height, struct buffer* src, const int32_t* r
 
 static bool load_egl(void)
 {
-    static int loaded;  /* 0 not tried, 1 ok, -1 missing */
+    static bool loaded;
     if (!loaded) {
         p_eglGetNativeClientBufferANDROID = (PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC)eglGetProcAddress("eglGetNativeClientBufferANDROID");
         p_eglCreateImageKHR = (PFNEGLCREATEIMAGEKHRPROC)eglGetProcAddress("eglCreateImageKHR");
@@ -439,12 +588,14 @@ static bool load_egl(void)
         p_eglCreateSyncKHR = (PFNEGLCREATESYNCKHRPROC)eglGetProcAddress("eglCreateSyncKHR");
         p_eglWaitSyncKHR = (PFNEGLWAITSYNCKHRPROC)eglGetProcAddress("eglWaitSyncKHR");
         p_eglDestroySyncKHR = (PFNEGLDESTROYSYNCKHRPROC)eglGetProcAddress("eglDestroySyncKHR");
+        const char* extensions = eglQueryString(eglGetCurrentDisplay(), EGL_EXTENSIONS);
+        p_eglDupNativeFenceFDANDROID = extensions && strstr(extensions, "EGL_ANDROID_native_fence_sync")
+            ? (PFNEGLDUPNATIVEFENCEFDANDROIDPROC)eglGetProcAddress("eglDupNativeFenceFDANDROID") : NULL;
         loaded = p_eglGetNativeClientBufferANDROID && p_eglCreateImageKHR && p_eglDestroyImageKHR &&
-                 p_glEGLImageTargetTexture2DOES && p_eglCreateSyncKHR && p_eglWaitSyncKHR &&
-                 p_eglDestroySyncKHR ? 1 : -1;
-        if (loaded < 0) LOG("EGL AHardwareBuffer / native fence entry points missing, direct transport off");
+                 p_glEGLImageTargetTexture2DOES;
+        if (!loaded) LOG("EGL hardware buffer entry points unavailable");
     }
-    return loaded > 0;
+    return loaded;
 }
 
 static void clear_import(struct buffer* b)
@@ -456,50 +607,125 @@ static void clear_import(struct buffer* b)
     b->image = EGL_NO_IMAGE_KHR;
 }
 
-/* Drops buffers from connections that have ended. Called with g_lock held. */
 static void collect_locked(void)
 {
-    int kept = 0;
-    for (int i = 0; i < g_buffer_count; i++) {
-        if (g_buffers[i].generation != g_generation) {
-            clear_import(&g_buffers[i]);
-            AHardwareBuffer_release(g_buffers[i].buffer);
-        } else g_buffers[kept++] = g_buffers[i];
+    while (g_retired_count) {
+        struct buffer* b = &g_retired[--g_retired_count];
+        clear_import(b);
+        AHardwareBuffer_release(b->buffer);
     }
-    if (kept != g_buffer_count) g_shown_valid = false;
-    g_buffer_count = kept;
+}
+
+/* Try the native image first. Some gralloc implementations can map the
+ * exact same RGBA buffer but cannot expose it as a GLES framebuffer. */
+static bool attach_texture(struct buffer* b)
+{
+    GLint texture, read;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture);
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+    glGenTextures(1, &b->texture);
+    glGenFramebuffers(1, &b->fbo);
+    if (!b->texture || !b->fbo) return false;
+    glBindTexture(GL_TEXTURE_2D, b->texture);
+    if (b->image) p_glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, b->image);
+    else glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, b->width, b->height);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, b->fbo);
+    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, b->texture, 0);
+    GLenum status = glCheckFramebufferStatus(GL_READ_FRAMEBUFFER);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, read);
+    if (status == GL_FRAMEBUFFER_COMPLETE) return true;
+    LOG("slot %u layer %u: incomplete framebuffer 0x%x, GL error 0x%x", b->slot, b->layer, status, glGetError());
+    return false;
+}
+
+static bool prepare_buffer(struct buffer* b)
+{
+    AHardwareBuffer_Desc desc;
+    AHardwareBuffer_describe(b->buffer, &desc);
+    if (desc.format != AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM || desc.layers != 1) return false;
+    if ((desc.usage & AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE) && load_egl()) {
+        static const EGLint attrs[] = { EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE };
+        EGLClientBuffer client = p_eglGetNativeClientBufferANDROID(b->buffer);
+        if (client) b->image = p_eglCreateImageKHR(eglGetCurrentDisplay(), EGL_NO_CONTEXT,
+                                                   EGL_NATIVE_BUFFER_ANDROID, client, attrs);
+        if (b->image && attach_texture(b)) return true;
+        if (!b->image) LOG("slot %u layer %u: EGL import failed 0x%x", b->slot, b->layer, eglGetError());
+        clear_import(b);
+    }
+    if (desc.stride < b->width || desc.stride > INT32_MAX || !attach_texture(b)) {
+        clear_import(b);
+        return false;
+    }
+    b->stride = desc.stride;
+    LOG("slot %u layer %u: using mapped RGBA upload", b->slot, b->layer);
+    return true;
+}
+
+/* Gralloc and GLES can use the same driver connection. Even glGetIntegerv
+ * can block while the CPU owns an AHardwareBuffer. Pack the rows into one
+ * reusable scratch image and release the lock before entering the driver. */
+static bool copy_pixels(struct buffer* b)
+{
+    const size_t row_bytes = (size_t)b->width * 4;
+    const size_t size = row_bytes * b->height;  /* bounded by WXR_DIRECT_MAX_DIMENSION */
+    if (size > g_pixel_capacity) {
+        uint8_t* next = realloc(g_pixels, size);
+        if (!next) return false;
+        g_pixels = next;
+        g_pixel_capacity = size;
+    }
+    void* pixels = NULL;
+    if (AHardwareBuffer_lock(b->buffer, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, NULL, &pixels)) return false;
+    if (pixels) {
+        for (uint32_t y = 0; y < b->height; ++y)
+            memcpy(g_pixels + y * row_bytes, (uint8_t*)pixels + (size_t)y * b->stride * 4, row_bytes);
+    }
+    if (AHardwareBuffer_unlock(b->buffer, NULL) || !pixels) return false;
+    GLint texture, pbo, alignment, row, skip_x, skip_y;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture);
+    glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &pbo);
+    glGetIntegerv(GL_UNPACK_ALIGNMENT, &alignment);
+    glGetIntegerv(GL_UNPACK_ROW_LENGTH, &row);
+    glGetIntegerv(GL_UNPACK_SKIP_PIXELS, &skip_x);
+    glGetIntegerv(GL_UNPACK_SKIP_ROWS, &skip_y);
+    glBindTexture(GL_TEXTURE_2D, b->texture);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+    glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, b->width, b->height, GL_RGBA, GL_UNSIGNED_BYTE, g_pixels);
+    GLenum error = glGetError();
+    glPixelStorei(GL_UNPACK_SKIP_ROWS, skip_y);
+    glPixelStorei(GL_UNPACK_SKIP_PIXELS, skip_x);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, row);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, alignment);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    b->cached = error == GL_NO_ERROR;
+    return b->cached;
 }
 
 /* The buffer for a view, with its texture and read framebuffer made on first use. */
-static struct buffer* find_buffer(uint32_t slot, uint32_t layer)
+static struct buffer* find_buffer(uint32_t slot, uint32_t layer, const int32_t* rect)
 {
     for (int i = g_buffer_count - 1; i >= 0; i--) {
         struct buffer* b = &g_buffers[i];
-        if (b->slot != slot || b->layer != layer || b->generation != g_generation) continue;
-        if (!b->fbo) {
-            static const EGLint attrs[] = { EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE };
-            EGLClientBuffer client = p_eglGetNativeClientBufferANDROID(b->buffer);
-            b->image = p_eglCreateImageKHR(eglGetCurrentDisplay(), EGL_NO_CONTEXT,
-                                           EGL_NATIVE_BUFFER_ANDROID, client, attrs);
-            if (b->image == EGL_NO_IMAGE_KHR) {
-                LOG("slot %u layer %u: eglCreateImageKHR failed 0x%x", slot, layer, eglGetError());
-                return NULL;
-            }
-            glGenTextures(1, &b->texture);
-            glBindTexture(GL_TEXTURE_2D, b->texture);
-            p_glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, b->image);
-            glBindTexture(GL_TEXTURE_2D, 0);
-            glGenFramebuffers(1, &b->fbo);
-            glBindFramebuffer(GL_READ_FRAMEBUFFER, b->fbo);
-            glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, b->texture, 0);
-            GLenum status = glCheckFramebufferStatus(GL_READ_FRAMEBUFFER);
-            glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
-            if (status != GL_FRAMEBUFFER_COMPLETE) {
-                LOG("slot %u layer %u: framebuffer incomplete", slot, layer);
-                clear_import(b);
-                return NULL;
-            }
+        if (b->slot != slot || b->layer != layer) continue;
+        for (int axis = 0; axis < 2; axis++) {
+            int64_t limit = axis ? b->height : b->width;
+            int64_t end = (int64_t)rect[axis] + rect[axis + 2];
+            if (!rect[axis + 2] || rect[axis] < 0 || rect[axis] > limit || end < 0 || end > limit) return NULL;
         }
+        if (!b->fbo && !prepare_buffer(b)) {
+            LOG("slot %u layer %u: cannot attach hardware buffer", slot, layer);
+            reject_locked();
+            return NULL;
+        }
+        /* CPU uploads remain unchanged until ACQUIRE. GPU layers may
+         * change every frame, but two eyes can share a double-wide one. */
+        if (!b->upload) b->cached = false;
         return b;
     }
     return NULL;
@@ -510,17 +736,42 @@ static bool gpu_wait(int fd)
 {
     const EGLint attrs[] = { EGL_SYNC_NATIVE_FENCE_FD_ANDROID, fd, EGL_NONE };
     EGLDisplay display = eglGetCurrentDisplay();
+    if (!p_eglCreateSyncKHR || !p_eglWaitSyncKHR || !p_eglDestroySyncKHR) return wait_fd(fd, 50);
     EGLSyncKHR sync = p_eglCreateSyncKHR(display, EGL_SYNC_NATIVE_FENCE_ANDROID, attrs);
-    if (sync == EGL_NO_SYNC_KHR) {
-        /* EGL only takes the fd on success: wait on the CPU instead, then drop it. */
-        struct pollfd p = { fd, POLLIN, 0 };
-        bool signaled = poll(&p, 1, 50) == 1 && (p.revents & POLLIN);
-        close(fd);
-        return signaled;
-    }
+    if (sync == EGL_NO_SYNC_KHR) return wait_fd(fd, 50);  /* EGL only takes the fd on success */
     bool queued = p_eglWaitSyncKHR(display, sync, 0) == EGL_TRUE;
     p_eglDestroySyncKHR(display, sync);
     return queued;
+}
+
+/* GL fences are cumulative on this context. Retain only the newest use of
+ * each imported buffer, including a static overlay shown many times. */
+static void fence_reads(struct buffer** src, uint32_t count)
+{
+    EGLDisplay display = eglGetCurrentDisplay();
+    EGLSyncKHR sync = EGL_NO_SYNC_KHR;
+    bool wait = false;
+    if (p_eglDupNativeFenceFDANDROID && p_eglCreateSyncKHR && p_eglDestroySyncKHR) {
+        sync = p_eglCreateSyncKHR(display, EGL_SYNC_NATIVE_FENCE_ANDROID, NULL);
+        if (sync != EGL_NO_SYNC_KHR) glFlush();
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        struct buffer* b = src[i];
+        if (b->read_fence >= 0) close(b->read_fence);
+        b->read_fence = sync == EGL_NO_SYNC_KHR ? -1 : p_eglDupNativeFenceFDANDROID(display, sync);
+        if (b->read_fence < 0) wait = true;
+    }
+    if (sync != EGL_NO_SYNC_KHR) p_eglDestroySyncKHR(display, sync);
+    if (!wait) return;
+
+    /* No native fence export: bound the wait here on the GL thread. A
+     * timeout marks reads unsafe so the next writer uses a fresh buffer. */
+    GLsync fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    GLenum status = fence ? glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, 25000000ull) : GL_WAIT_FAILED;
+    if (fence) glDeleteSync(fence);
+    if (status == GL_ALREADY_SIGNALED || status == GL_CONDITION_SATISFIED) return;
+    for (uint32_t i = 0; i < count; i++)
+        if (src[i]->read_fence < 0) src[i]->read_fence = -2;
 }
 
 static bool ensure_eyes(XrSession session, int width, int height)
@@ -559,7 +810,13 @@ static bool ensure_quad(XrSession session, uint32_t q, int width, int height)
 /* Waits for the bridge's copy (taking the fd), then copies rect of src into the whole of target. */
 static bool blit(struct XrFramebuffer* target, int width, int height, struct buffer* src, const int32_t* r, int fd, bool opaque, bool key)
 {
-    if (!gpu_wait(fd) || !XrFramebufferAcquire(target)) return false;
+    if (fd >= 0 && !(src->image ? gpu_wait(fd) : wait_fd(fd, 50))) return false;
+    if (!src->image && !src->cached && !copy_pixels(src)) {
+        LOG("slot %u layer %u: mapped RGBA upload failed", src->slot, src->layer);
+        reject_locked();
+        return false;
+    }
+    if (!XrFramebufferAcquire(target)) return false;
     if (key && key_program()) {
         key_copy(width, height, src, r);
         return XrFramebufferRelease(target);
@@ -581,24 +838,46 @@ static bool blit(struct XrFramebuffer* target, int width, int height, struct buf
 }
 
 /* Copies a newly arrived frame into the eye and quad swapchains. Takes the fds. */
-static void take_frame(XrSession session, struct wxr_direct_frame* frame, int* fds, int fd_count)
+static void take_frame(XrSession session, const struct wxr_direct_frame* frame, const int* fds, int fd_count)
 {
     struct buffer* src[WXR_DIRECT_MAX_FDS] = { 0 };
-    uint32_t v, q, n = frame->view_count + frame->quad_count;
-    bool ok = (int)n == fd_count && frame->view_count <= WXR_DIRECT_MAX_VIEWS &&
-              frame->quad_count <= WXR_DIRECT_MAX_QUADS &&
-              (frame->view_count == 0 || frame->view_count == WXR_DIRECT_MAX_VIEWS);
+    const uint32_t views = frame->view_count, quads = frame->quad_count, n = views + quads;
+    uint32_t v, q;
+    int sync[WXR_DIRECT_MAX_FDS], used = 0;
+    struct buffer* reads[WXR_DIRECT_MAX_FDS];
+    uint32_t read_count = 0;
+    bool ok = n && quads <= WXR_DIRECT_MAX_QUADS && (views == 0 || views == WXR_DIRECT_MAX_VIEWS);
 
-    for (v = 0; ok && v < frame->view_count; v++)
-        ok = (src[v] = find_buffer(frame->views[v].slot, frame->views[v].layer)) != NULL;
-    for (q = 0; ok && q < frame->quad_count; q++)
-        ok = (src[frame->view_count + q] = find_buffer(frame->quads[q].slot, frame->quads[q].layer)) != NULL;
+    for (uint32_t i = 0; ok && i < n; i++) {
+        if (i < views) {
+            const struct wxr_direct_view* in = &frame->views[i];
+            src[i] = find_buffer(in->slot, in->layer, in->rect);
+        } else {
+            const struct wxr_direct_quad* in = &frame->quads[i - views];
+            src[i] = find_buffer(in->slot, in->layer, in->rect);
+        }
+        if (!src[i]) {
+            ok = false;
+            break;
+        }
+        /* A mapped upload has already consumed its bytes before ACQUIRE
+         * can run. Version 2 producers never request ownership back. */
+        if (src[i]->handback && src[i]->image) {
+            uint32_t j = 0;
+            while (j < read_count && reads[j] != src[i]) j++;
+            if (j == read_count) reads[read_count++] = src[i];
+        }
+        if (src[i]->upload || frame->header.type == WXR_DIRECT_READY_FRAME) sync[i] = -1;
+        else if (used < fd_count) sync[i] = fds[used++];
+        else ok = false;
+    }
+    ok = ok && used == fd_count;
     /* Resizing can destroy old swapchains. Only publish a complete set of new images. */
     g_shown_valid = false;
     /* A negative extent is a flipped image (inverted texture bounds): the blit flips it back */
-    if (ok && frame->view_count)
+    if (ok && views)
         ok = ensure_eyes(session, abs(frame->views[0].rect[2]), abs(frame->views[0].rect[3]));
-    for (q = 0; ok && q < frame->quad_count; q++)
+    for (q = 0; ok && q < quads; q++)
         ok = ensure_quad(session, q, abs(frame->quads[q].rect[2]), abs(frame->quads[q].rect[3]));
     if (!ok) {
         for (int i = 0; i < fd_count; i++) close(fds[i]);
@@ -606,48 +885,23 @@ static void take_frame(XrSession session, struct wxr_direct_frame* frame, int* f
     }
 
     /* Consume every fence even if one view is unavailable. */
-    for (v = 0; v < frame->view_count; v++)
-        if (!blit(&g_eyes[v], g_eye_width, g_eye_height, src[v], frame->views[v].rect, fds[v],
+    for (v = 0; v < views; v++)
+        if (!blit(&g_eyes[v], g_eye_width, g_eye_height, src[v], frame->views[v].rect, sync[v],
                   XrDirectOpaqueEyes, XrDirectOpaqueEyes && XrDirectKeyMode)) ok = false;
-    for (q = 0; q < frame->quad_count; q++)
-        if (!blit(&g_quads[q], g_quad_width[q], g_quad_height[q], src[frame->view_count + q],
-                  frame->quads[q].rect, fds[frame->view_count + q], false, false)) ok = false;
+    for (q = 0; q < quads; q++)
+        if (!blit(&g_quads[q], g_quad_width[q], g_quad_height[q], src[views + q],
+                  frame->quads[q].rect, sync[views + q], false, false)) ok = false;
     glBindFramebuffer(GL_FRAMEBUFFER, 0);  /* the released images are not a place to draw */
+    if (read_count) fence_reads(reads, read_count);
     if (!ok) return;
     g_shown = *frame;
     g_shown_valid = true;
 }
 
-bool XrDirectBuildLayer(XrSession session, XrCompositionLayerProjection* layer,
-                        XrCompositionLayerProjectionView* views,
-                        XrCompositionLayerQuad* quads, int* quad_count)
+static bool build_layers(XrCompositionLayerProjection* layer, XrCompositionLayerProjectionView* views,
+                         XrCompositionLayerQuad* quads, int* quad_count)
 {
-    struct wxr_direct_frame frame;
-    int fds[WXR_DIRECT_MAX_FDS];
-    int fd_count = 0;
-    bool fresh = false, recent;
     XrSpace space = XR_NULL_HANDLE;
-
-    *quad_count = 0;
-    if (!load_egl()) return false;
-
-    /* Held through the copy: the socket thread appends to g_buffers under it. */
-    pthread_mutex_lock(&g_lock);
-    collect_locked();
-    recent = g_frame_time > 0 && now_ms() - g_frame_time < FRAME_TIMEOUT_MS;
-    if (g_has_frame) {
-        frame = g_frame;
-        fd_count = g_frame_fd_count;
-        memcpy(fds, g_frame_fds, sizeof(int) * fd_count);
-        g_frame_fd_count = 0;
-        g_has_frame = false;
-        fresh = true;
-    }
-    if (fresh) take_frame(session, &frame, fds, fd_count);
-    pthread_mutex_unlock(&g_lock);
-
-    if (!recent || !g_shown_valid) return false;
-
     for (uint32_t q = 0; q < g_shown.quad_count; q++) {
         const struct wxr_direct_quad* in = &g_shown.quads[q];
         XrCompositionLayerQuad* out = &quads[*quad_count];
@@ -674,7 +928,7 @@ bool XrDirectBuildLayer(XrSession session, XrCompositionLayerProjection* layer,
     }
 
     memset(layer, 0, sizeof(*layer));
-    if (!g_shown.view_count) return true;  /* quads only, as on a loading screen */
+    if (!g_shown.view_count) return *quad_count > 0;  /* quads only, as on a loading screen */
 
     space = g_resolve_space ? g_resolve_space(g_shown.space) : XR_NULL_HANDLE;
     if (space == XR_NULL_HANDLE) {
@@ -706,20 +960,63 @@ bool XrDirectBuildLayer(XrSession session, XrCompositionLayerProjection* layer,
     return true;
 }
 
+bool XrDirectBuildLayer(XrSession session, XrCompositionLayerProjection* layer,
+                        XrCompositionLayerProjectionView* views,
+                        XrCompositionLayerQuad* quads, int* quad_count)
+{
+    *quad_count = 0;
+
+    /* Serialize use with ACQUIRE and RELEASE. Only this render thread may
+     * resolve guest spaces, including when reusing the last frame. */
+    pthread_mutex_lock(&g_lock);
+    collect_locked();
+    double now = now_ms();
+    bool recent = g_frame_time > 0 && now - g_frame_time < FRAME_TIMEOUT_MS;
+    if (!recent || g_rejected) clear_stream_locked();
+    bool fresh = g_has_frame;
+    if (fresh) {
+        take_frame(session, &g_frame, g_frame_fds, g_frame_fd_count);
+        g_frame_fd_count = 0;
+        g_has_frame = false;
+    }
+    bool displayed = recent && !g_rejected && g_shown_valid && build_layers(layer, views, quads, quad_count);
+    if (displayed) {
+        g_unshown_since = 0;
+        g_recovery_ms = FRAME_TIMEOUT_MS;
+    } else if (fresh && !g_rejected) {
+        /* Count only newly delivered frames that cannot be displayed.
+         * A busy image or recenter may recover, and a render pause starts
+         * a new interval even if the game kept sending packets. */
+        if (!g_unshown_since || now - g_last_attempt >= FRAME_TIMEOUT_MS) g_unshown_since = now;
+        else if (now - g_unshown_since >= FRAME_TIMEOUT_MS) {
+            LOG("Direct frames could not be displayed for %d ms", FRAME_TIMEOUT_MS);
+            reject_locked();
+        }
+        g_last_attempt = now;
+    }
+    g_displayed = displayed;
+    pthread_mutex_unlock(&g_lock);
+    return displayed;
+}
+
+static enum XrDirectState state_locked(void)
+{
+    if (g_rejected || !g_frame_time || now_ms() - g_frame_time >= FRAME_TIMEOUT_MS) return XR_DIRECT_NONE;
+    return g_displayed ? XR_DIRECT_ACTIVE : XR_DIRECT_PENDING;
+}
+
 enum XrDirectState XrDirectGetState(void)
 {
-    bool recent;
     pthread_mutex_lock(&g_lock);
-    recent = g_frame_time > 0 && now_ms() - g_frame_time < FRAME_TIMEOUT_MS;
+    enum XrDirectState state = state_locked();
     pthread_mutex_unlock(&g_lock);
-    if (!recent) return XR_DIRECT_NONE;
-    if (!g_shown_valid || !g_resolve_space ||
-        (g_shown.view_count && g_resolve_space(g_shown.space) == XR_NULL_HANDLE))
-        return XR_DIRECT_PENDING;
-    return XR_DIRECT_ACTIVE;
+    return state;
 }
 
 float XrDirectFps(void)
 {
-    return XrDirectGetState() == XR_DIRECT_ACTIVE ? g_fps : 0.0f;
+    pthread_mutex_lock(&g_lock);
+    float fps = state_locked() == XR_DIRECT_ACTIVE ? g_fps : 0.0f;
+    pthread_mutex_unlock(&g_lock);
+    return fps;
 }

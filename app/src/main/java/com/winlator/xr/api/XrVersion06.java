@@ -18,19 +18,19 @@
  */
 package com.winlator.xr.api;
 
-import android.util.Pair;
-
 import androidx.annotation.NonNull;
 
 import com.winlator.xr.XrActivity;
 
-import java.util.ArrayList;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicReference;
 
 public class XrVersion06 extends XrVersion05 {
 
-    protected final ArrayList<Pair<Integer, Integer>> spaces = new ArrayList<>();
+    protected static final int POSE_BYTES = 2 * 4 + 14 * 4; // TrackingPose in main.cpp
+    protected int poseCount; // updated and encoded on the GL thread
 
     private final AtomicReference<String[]> pendingSpaces = new AtomicReference<>();
 
@@ -74,6 +74,7 @@ public class XrVersion06 extends XrVersion05 {
         // Process reference spaces
         if (idx < parts.length) {
             int count = Integer.parseInt(parts[idx++]);
+            if (count < 0 || count > (parts.length - idx) / 9) return;
             for (int i = 0; i < count; i++) {
                 int space = Integer.parseInt(parts[idx++]);
                 int type = Integer.parseInt(parts[idx++]);
@@ -86,6 +87,7 @@ public class XrVersion06 extends XrVersion05 {
         // Process action spaces
         if (idx < parts.length) {
             int count = Integer.parseInt(parts[idx++]);
+            if (count < 0 || count > (parts.length - idx) / 10) return;
             for (int i = 0; i < count; i++) {
                 int space = Integer.parseInt(parts[idx++]);
                 int type = Integer.parseInt(parts[idx++]);
@@ -96,20 +98,16 @@ public class XrVersion06 extends XrVersion05 {
             }
         }
 
-        // Process locate spaces
+        // Publish only a complete list. The native snapshot retains the IDs
+        // alongside the poses in this same order for both encoders.
         if (idx < parts.length) {
-            synchronized (spaces) {
-                int count = Integer.parseInt(parts[idx++]);
-                if (count < 0 || count > (parts.length - idx) / 2) return;
-                spaces.clear();
-                instance.clearLocateSpaces();
-                for (int i = 0; i < count; i++) {
-                    int a = Integer.parseInt(parts[idx++]);
-                    int b = Integer.parseInt(parts[idx++]);
-                    spaces.add(new Pair<>(a, b));
-                    instance.addLocateSpace(a, b);
-                }
-            }
+            int count = Integer.parseInt(parts[idx++]);
+            if (count < 0 || count > (parts.length - idx) / 2) return;
+            int[] pairs = new int[count * 2];
+            for (int i = 0; i < pairs.length; i++) pairs[i] = Integer.parseInt(parts[idx++]);
+            // Only guests using the per-eye optics from WXR8 echo this token.
+            instance.setLocateSpaces(pairs, idx < parts.length && "WXR8".equals(parts[idx]));
+            poseCount = count;
         }
     }
 
@@ -140,23 +138,15 @@ public class XrVersion06 extends XrVersion05 {
             out.append(buttons[i] ? 'T' : 'F');
         }
 
-        out.append(' ');
-        synchronized (spaces) {
-            out.append(spaces.size()).append(' ');
-            for (Pair<Integer, Integer> space : spaces) {
-                out.append(space.first).append(' ');
-                out.append(space.second).append(' ');
-                float[] pose = instance.getPose(space.first, space.second);
-                if (pose.length != 7) pose = new float[7];
-                for (float f : pose) {
-                    // Five decimals: at three, a quaternion was rounded to about a twentieth of a degree
-                    appendFixed(out, f, 5, true);
-                    out.append(' ');
-                }
-                float[] velocity = instance.getPoseVelocity(space.first, space.second);
-                if (velocity.length != 7) velocity = new float[7];
-                for (float f : velocity) {
-                    appendFixed(out, f, 3, true);
+        out.append(' ').append(poseCount).append(' ');
+        if (poseCount > 0) {
+            ByteBuffer poses = ByteBuffer.allocate(poseCount * POSE_BYTES).order(ByteOrder.LITTLE_ENDIAN);
+            instance.writeTrackingFrame(poses.array(), 0, false);
+            for (int i = 0; i < poseCount; i++) {
+                out.append(poses.getInt()).append(' ').append(poses.getInt()).append(' ');
+                for (int j = 0; j < 14; j++) {
+                    // Five decimals for the pose to preserve quaternion precision, three for velocity.
+                    appendFixed(out, poses.getFloat(), j < 7 ? 5 : 3, true);
                     out.append(' ');
                 }
             }

@@ -29,7 +29,7 @@ import com.winlator.cmod.R;
 public final class XrStartupDialog extends XrContentDialog {
     private final TextView label;
     private final String closingText;
-    private boolean closing;
+    private volatile boolean closing;
 
     public XrStartupDialog(Activity activity) {
         super(activity, android.R.style.Theme_Translucent_NoTitleBar_Fullscreen);
@@ -43,6 +43,10 @@ public final class XrStartupDialog extends XrContentDialog {
 
         // Keep the session focused so controllers work while Windows starts.
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
+    }
+
+    public boolean isStarting() {
+        return !closing;
     }
 
     public void showClosing() {

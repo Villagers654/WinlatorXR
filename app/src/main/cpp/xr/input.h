@@ -88,11 +88,6 @@ struct XrInput {
     struct XrOneEuroPose PoseFilter[4];
     bool Smoothing;
     XrActionStateVector2f JoystickState[2];
-    float VibrationChannelDuration[2];
-    float VibrationChannelIntensity[2];
-
-    // Timer
-    unsigned long SysTimeBase;
 };
 
 void XrInputInit(struct XrEngine* engine, struct XrInput* input);
@@ -100,7 +95,8 @@ uint32_t XrInputGetButtonState(struct XrInput* input, int controller);
 XrVector2f XrInputGetJoystickState(struct XrInput* input, int controller);
 XrPosef XrInputGetPose(struct XrInput* input, int controller);
 void XrInputUpdate(struct XrEngine* engine, struct XrInput* input);
-void XrInputVibrate(struct XrInput* input, int duration, int chan, float intensity);
+void XrInputVibrate(struct XrInput* input, XrSession session, int hand, XrDuration duration,
+                    float amplitude, float frequency);
 
 XrAction XrInputCreateAction(XrActionSet output_set, XrActionType type, const char* name,
                              const char* desc, int count_subaction_path, XrPath* subaction_path);
@@ -112,5 +108,3 @@ XrActionStateVector2f XrInputGetActionStateVector2(XrSession session, XrAction a
 XrActionSuggestedBinding XrInputGetBinding(XrInstance instance, XrAction action, const char* name);
 XrAction XrInputGetControllerAction(struct XrInput* input, int type, int grip);
 XrPath XrInputGetControllerPath(struct XrInput* input, int type);
-int XrInputGetMilliseconds(struct XrInput* input);
-void XrInputProcessHaptics(struct XrInput* input, XrSession session);

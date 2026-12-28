@@ -118,6 +118,10 @@ public class XrInput {
         }
     }
 
+    public XrHaptics getHaptics() {
+        return xrHaptics;
+    }
+
     public void unload() {
         if (xrAPI != null) xrAPI.close();
         xServerExecutor.shutdownNow();
@@ -349,7 +353,6 @@ public class XrInput {
             XrActivity.isHeadTrackingAllowed = (vrMode == 0) || (vrMode == 3);
             XrActivity.isUDP = vrMode > 0;
             XrActivity.isVR = vrMode == 1;
-            instance.nativeSetUseVR(XrActivity.getVR());
             // Unlike getVR(), this stays true across menus and window focus changes, so the
             // environment and edge glow do not come back mid-game and cost frames a native
             // VR title has none to spare.

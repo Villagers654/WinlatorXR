@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <string>
 #include <vector>
 #include <mutex>
 #include <unistd.h>
@@ -29,11 +30,26 @@
 
 #include "openxr.h"
 
-std::vector<std::pair<int, int> > xr_locate_spaces;
-std::map<std::pair<int, int>, XrPosef> xr_poses;
-std::map<std::pair<int, int>, XrSpaceVelocity> xr_velocities;
-std::map<int, XrReferenceSpaceCreateInfo> xr_info;
-std::map<int, XrSpace> xr_spaces;
+// Keep one reusable record per requested pair, in the original WXR7 wire
+// order. Unavailable spaces retain the pair's IDs with a zero pose.
+struct TrackingPose {
+    int32_t space, base;
+    float pose[7];     // position xyz, orientation xyzw
+    float velocity[7]; // flags, linear xyz, angular xyz
+};
+static_assert(sizeof(TrackingPose) == 64, "WXR7 pose size");
+std::vector<TrackingPose> xr_locate_spaces;
+static std::vector<jbyte> xr_location_flags;
+
+struct GuestSpace {
+    XrSpace handle;
+    XrReferenceSpaceCreateInfo reference; // zero for action spaces
+    bool used;
+    bool retiring;
+};
+std::map<int, GuestSpace> xr_spaces;
+bool xr_spaces_updated = false;
+int xr_last_recenter = 0;
 XrVector3f xr_camera_offset = {};
 bool xr_initialized = false;
 static jobject xr_activity = nullptr;
@@ -102,69 +118,149 @@ void OXRCheckErrors(XrResult result, const char* file, int line) {
 #endif
 
 void updatePoses() {
-    if (xr_locate_spaces.empty()) {
-        return;
-    }
+    for (size_t i = 0; i < xr_locate_spaces.size(); ++i) {
+        auto& record = xr_locate_spaces[i];
+        xr_location_flags[i] = 0;
+        record = {record.space, record.base, {}, {}};
+        auto base = xr_spaces.find(record.base);
+        if (base == xr_spaces.end()) continue;
 
-    xr_poses.clear();
-    xr_velocities.clear();
-    for (auto& space : xr_locate_spaces) {
-        bool hasFirst = xr_spaces.find(space.first) != xr_spaces.end();
-        bool hasSecond = xr_spaces.find(space.second) != xr_spaces.end();
-
-        if ((space.first == 0) && hasSecond) {
-            XrViewLocateInfo projection_info = {};
-            projection_info.type = XR_TYPE_VIEW_LOCATE_INFO;
-            projection_info.next = NULL;
-            projection_info.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
-            projection_info.displayTime = xr_module_engine.PredictedDisplayTime;
-            projection_info.space = xr_spaces[space.second];
-
-            XrView projections[XrMaxNumEyes] = {};
-            for (auto & projection : projections) {
-                projection.type = XR_TYPE_VIEW;
-            }
-            uint32_t projection_capacity = XrMaxNumEyes;
-            uint32_t projection_count = projection_capacity;
-            XrViewState view_state = {XR_TYPE_VIEW_STATE, NULL};
-            OXR(xrLocateViews(xr_module_engine.Session, &projection_info, &view_state,
-                              projection_capacity, &projection_count, projections));
-
-            XrPosef pose;
-            pose.orientation = projections[0].pose.orientation;
-            pose.position.x = (projections[0].pose.position.x + projections[1].pose.position.x) * 0.5f;
-            pose.position.y = (projections[0].pose.position.y + projections[1].pose.position.y) * 0.5f;
-            pose.position.z = (projections[0].pose.position.z + projections[1].pose.position.z) * 0.5f;
-            xr_poses[space] = pose;
-
-            XrSpaceVelocity velocity = {XR_TYPE_SPACE_VELOCITY};
-            XrSpaceLocation head = {XR_TYPE_SPACE_LOCATION, &velocity};
-            OXR(xrLocateSpace(xr_module_engine.HeadSpace, xr_spaces[space.second],
-                              xr_module_engine.PredictedDisplayTime, &head));
-            xr_velocities[space] = velocity;
-        } else if (hasFirst && hasSecond) {
-            XrSpaceVelocity velocity = {XR_TYPE_SPACE_VELOCITY};
-            XrSpaceLocation loc = {};
-            loc.type = XR_TYPE_SPACE_LOCATION;
-            loc.next = &velocity;
-            OXR(xrLocateSpace(xr_spaces[space.first], xr_spaces[space.second],
-                              xr_module_engine.PredictedDisplayTime, &loc));
-            xr_poses[space] = loc.pose;
-            xr_velocities[space] = velocity;
+        // Space zero is the head. Using the left eye's orientation here would
+        // apply the eye's cant twice when the guest composes its view poses.
+        XrSpace source = xr_module_engine.HeadSpace;
+        if (record.space != 0) {
+            auto it = xr_spaces.find(record.space);
+            if (it == xr_spaces.end()) continue;
+            source = it->second.handle;
         }
+        XrSpaceVelocity velocity = {XR_TYPE_SPACE_VELOCITY};
+        XrSpaceLocation loc = {XR_TYPE_SPACE_LOCATION, &velocity};
+        if (XR_FAILED(xrLocateSpace(source, base->second.handle, xr_module_engine.PredictedDisplayTime, &loc)) ||
+            !(loc.locationFlags & (XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT))) continue;
+
+        // A controller can keep reporting its rotation after it leaves the
+        // tracking volume. Do not turn that into a tracked position at zero.
+        xr_location_flags[i] = static_cast<jbyte>(loc.locationFlags);
+        const auto pos = (loc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) ? loc.pose.position : XrVector3f{};
+        const auto q = (loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT)
+                         ? loc.pose.orientation : XrQuaternionf{0, 0, 0, 1};
+        const auto v = (velocity.velocityFlags & XR_SPACE_VELOCITY_LINEAR_VALID_BIT) ? velocity.linearVelocity : XrVector3f{};
+        const auto w = (velocity.velocityFlags & XR_SPACE_VELOCITY_ANGULAR_VALID_BIT) ? velocity.angularVelocity : XrVector3f{};
+        record = {record.space, record.base,
+                  {pos.x, pos.y, pos.z, q.x, q.y, q.z, q.w},
+                  {(float)velocity.velocityFlags, v.x, v.y, v.z, w.x, w.y, w.z}};
+        // A single nonfinite sample would invalidate the entire packet.
+        for (float& value : record.pose) if (!std::isfinite(value)) value = 0;
+        for (float& value : record.velocity) if (!std::isfinite(value)) value = 0;
     }
 }
 
-// The direct transport names spaces by the game's id, the same key XrAPI uses
+// Optional little-endian trailer following the last WXR7 pose. A reader
+// that knows only the original layout stops at the advertised pose count.
+struct TrackingFrame {
+    uint8_t magic[4] = {'W', 'X', 'R', 8};
+    enum : uint32_t { Eyes = 1, Bounds = 2, ShouldRender = 4, Timing = 8, Lead = 16, Locations = 32 };
+    uint32_t flags;
+    XrTime displayTime;
+    XrDuration period;
+    XrDuration lead;
+    XrExtent2Df bounds;
+    struct {
+        XrVector3f position;
+        XrQuaternionf orientation;
+        XrFovf fov;
+    } eyes[XrMaxNumEyes];
+};
+static_assert(sizeof(TrackingFrame) == 128, "WXR8 tracking trailer size");
+
+static float scaled_angle(float angle, float scale) {
+    // A wide or canted lens can already approach 90 degrees. Keep its
+    // native edge if overscan would invert the projection's tangent.
+    float scaled = angle * scale;
+    return fabsf(scaled) < M_PI_2 ? scaled : angle;
+}
+
+static TrackingFrame trackingFrame(const XrEngine& engine, const XrRenderer& renderer) {
+    TrackingFrame frame{};
+    frame.displayTime = engine.PredictedDisplayTime;
+    frame.period = engine.PredictedDisplayPeriod;
+    if (frame.displayTime > 0 && frame.period > 0) frame.flags |= TrackingFrame::Timing;
+    if (engine.ShouldRender) frame.flags |= TrackingFrame::ShouldRender;
+    frame.bounds = renderer.StageBounds;
+    if (frame.bounds.width > 0 && frame.bounds.height > 0) frame.flags |= TrackingFrame::Bounds;
+
+    // Tracking status is relative to the world. The eye transforms, however,
+    // must be relative to VIEW, even before the guest has created any spaces.
+    frame.flags |= (uint32_t)(renderer.ViewStateFlags & 0xf) << 16;
+    XrViewLocateInfo info = {XR_TYPE_VIEW_LOCATE_INFO};
+    info.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+    info.displayTime = frame.displayTime;
+    info.space = engine.HeadSpace;
+    XrView views[XrMaxNumEyes] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
+    XrViewState state = {XR_TYPE_VIEW_STATE};
+    uint32_t count = 0;
+    const XrViewStateFlags valid = XR_VIEW_STATE_ORIENTATION_VALID_BIT | XR_VIEW_STATE_POSITION_VALID_BIT;
+    if (XR_SUCCEEDED(xrLocateViews(engine.Session, &info, &state, XrMaxNumEyes, &count, views)) &&
+        count == XrMaxNumEyes && (state.viewStateFlags & valid) == valid) {
+        const float scaleX = renderer.ConfigFloat[CONFIG_VIEWPORT_FOV_SCALE];
+        const float scaleY = renderer.ConfigFloat[CONFIG_VIEWPORT_FOV_SCALE_Y];
+        for (int i = 0; i < XrMaxNumEyes; ++i) {
+            const XrFovf& fov = views[i].fov;
+            frame.eyes[i] = {views[i].pose.position, views[i].pose.orientation,
+                             {scaled_angle(fov.angleLeft, scaleX), scaled_angle(fov.angleRight, scaleX),
+                              scaled_angle(fov.angleUp, scaleY), scaled_angle(fov.angleDown, scaleY)}};
+        }
+        frame.flags |= TrackingFrame::Eyes;
+    }
+
+    // XrTime and Wine's performance counter need not have the same epoch.
+    // Only send an absolute prediction lead when the runtime can convert it.
+    timespec display{}, now{};
+    if ((frame.flags & TrackingFrame::Timing) && engine.ConvertTimeToTimespec &&
+        engine.ConvertTimeToTimespec(engine.Instance, frame.displayTime, &display) == XR_SUCCESS &&
+        clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
+        frame.lead = (display.tv_sec - now.tv_sec) * 1000000000LL + display.tv_nsec - now.tv_nsec;
+        frame.flags |= TrackingFrame::Lead;
+    }
+    return frame;
+}
+
+// Space snapshots and Direct submissions arrive independently. The GL thread
+// keeps a space alive while either the game or the currently shown layer uses it.
+static XrSpace use_space(int id) {
+    auto it = xr_spaces.find(id);
+    if (it == xr_spaces.end()) return XR_NULL_HANDLE;
+    it->second.used = true;
+    return it->second.handle;
+}
+
 static XrSpace direct_space(uint64_t id) {
-    auto it = xr_spaces.find((int)id);
-    return it == xr_spaces.end() ? XR_NULL_HANDLE : it->second;
+    return use_space((int)id);
+}
+
+static void retire_spaces() {
+    if (!xr_spaces_updated) return;
+    xr_spaces_updated = false;
+    for (auto it = xr_spaces.begin(); it != xr_spaces.end();) {
+        GuestSpace& space = it->second;
+        // Give a delayed Direct frame one full snapshot to claim its spaces.
+        if (!space.used && space.retiring) {
+            xrDestroySpace(space.handle);
+            it = xr_spaces.erase(it);
+        } else {
+            space.retiring = !space.used;
+            space.used = false;
+            ++it;
+        }
+    }
 }
 
 // The headset recenter only moves LOCAL, so standing (STAGE) games get the head's yaw and floor spot applied here
 static XrPosef xr_stage_recenter = {{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
 
 static XrReferenceSpaceCreateInfo stage_recentered(XrReferenceSpaceCreateInfo info) {
+    if (info.referenceSpaceType != XR_REFERENCE_SPACE_TYPE_STAGE) return info;
+    info.referenceSpaceType = xr_module_engine.FloorType;
     if (info.referenceSpaceType != XR_REFERENCE_SPACE_TYPE_STAGE) return info;
     XrPosef pose = info.poseInReferenceSpace;
     XrQuaternionf q = xr_stage_recenter.orientation;
@@ -176,6 +272,7 @@ static XrReferenceSpaceCreateInfo stage_recentered(XrReferenceSpaceCreateInfo in
 }
 
 static void recenter_stage_spaces() {
+    if (xr_module_engine.FloorType != XR_REFERENCE_SPACE_TYPE_STAGE) return;
     XrPosef head = xr_module_renderer.HmdStage;
     XrQuaternionf h = head.orientation;
     // Yaw about +Y that turns -Z (OpenXR forward) to where the head faces
@@ -183,13 +280,14 @@ static void recenter_stage_spaces() {
     xr_stage_recenter.orientation = {0.0f, sinf(yaw / 2), 0.0f, cosf(yaw / 2)};
     xr_stage_recenter.position = {head.position.x, 0.0f, head.position.z};
 
-    for (auto& it : xr_info) {
-        if (it.second.referenceSpaceType != XR_REFERENCE_SPACE_TYPE_STAGE) continue;
-        XrReferenceSpaceCreateInfo space_info = stage_recentered(it.second);
+    for (auto& it : xr_spaces) {
+        GuestSpace& space = it.second;
+        if (space.reference.referenceSpaceType != XR_REFERENCE_SPACE_TYPE_STAGE) continue;
+        XrReferenceSpaceCreateInfo space_info = stage_recentered(space.reference);
         XrSpace output = XR_NULL_HANDLE;
         if (xrCreateReferenceSpace(xr_module_engine.Session, &space_info, &output) != XR_SUCCESS) continue;
-        xrDestroySpace(xr_spaces[it.first]);
-        xr_spaces[it.first] = output;
+        xrDestroySpace(space.handle);
+        space.handle = output;
     }
 }
 
@@ -293,6 +391,12 @@ Java_com_winlator_xr_XrActivity_nativeShutdown(JNIEnv *env, jobject obj) {
 
     // Spaces made for XrAPI clients are children of the session and die with it
     xr_spaces.clear();
+    xr_spaces_updated = false;
+    xr_last_recenter = 0;
+    xr_locate_spaces.clear();
+    xr_location_flags.clear();
+    xr_stage_recenter = {{0.0f, 0.0f, 0.0f, 1.0f}, {}};
+    xr_camera_offset = {};
     XrRendererDestroy(&xr_module_engine, &xr_module_renderer);
     XrEngineLeave(&xr_module_engine);
     XrEngineDestroy(&xr_module_engine);
@@ -317,21 +421,19 @@ JNIEXPORT jint JNICALL Java_com_winlator_xr_XrActivity_getHeight(JNIEnv *env, jo
 JNIEXPORT jboolean JNICALL
 Java_com_winlator_xr_XrActivity_initFrame(JNIEnv *env, jobject obj, jboolean immersive,
                                           jboolean sbs, jboolean sbsStretch, jboolean aer, jfloat distance) {
+    xr_module_renderer.ConfigFloat[CONFIG_VIEWPORT_FOV_SCALE] = 1.1f * xr_fov_scale / 100.0f;
+    xr_module_renderer.ConfigFloat[CONFIG_VIEWPORT_FOV_SCALE_Y] = 1.1f * xr_fov_scale_y / 100.0f;
     if (XrRendererInitFrame(&xr_module_engine, &xr_module_renderer)) {
         // Update controllers state
         XrInputUpdate(&xr_module_engine, &xr_module_input);
 
-        static int last_recenter = 0;
-        if (last_recenter != xr_module_renderer.RecenterCount) {
-            last_recenter = xr_module_renderer.RecenterCount;
+        if (xr_last_recenter != xr_module_renderer.RecenterCount) {
+            xr_last_recenter = xr_module_renderer.RecenterCount;
             recenter_stage_spaces();
         }
 
         // Get poses for XrAPI
         updatePoses();
-
-        // All spaces are located, we can lock the frame
-        XrRendererLockFrame(&xr_module_engine, &xr_module_renderer);
 
         // The panorama is decoded on a background thread but can only be uploaded with a
         // current GL context, which is this thread. Drain any pending upload here.
@@ -366,8 +468,6 @@ Java_com_winlator_xr_XrActivity_initFrame(JNIEnv *env, jobject obj, jboolean imm
         xr_module_renderer.ConfigInt[CONFIG_EDGE_GLOW] = xr_vr_app ? 0 : xr_edge_glow;
         xr_module_renderer.ConfigFloat[CONFIG_CANVAS_DISTANCE] = distance;
         xr_module_renderer.ConfigFloat[CONFIG_CANVAS_SIZE] = xr_aspect;
-        xr_module_renderer.ConfigFloat[CONFIG_VIEWPORT_FOV_SCALE] = 1.1f * xr_fov_scale / 100.0f;
-        xr_module_renderer.ConfigFloat[CONFIG_VIEWPORT_FOV_SCALE_Y] = 1.1f * xr_fov_scale_y / 100.0f;
         if (xr_fovx > 1) xr_module_renderer.ConfigFloat[CONFIG_VIEWPORT_FOVX] = xr_fovx;
         if (xr_fovy > 1) xr_module_renderer.ConfigFloat[CONFIG_VIEWPORT_FOVY] = xr_fovy;
         // In VR it only shows where a reduced field of view leaves the view uncovered
@@ -382,13 +482,6 @@ Java_com_winlator_xr_XrActivity_initFrame(JNIEnv *env, jobject obj, jboolean imm
         xr_module_renderer.ConfigInt[CONFIG_SBS_STRETCH] = sbsStretch;
         xr_module_renderer.ConfigFloat[CONFIG_SBS_TRIM] = sbs ? xr_sbs_trim / 100.0f : 0.0f;
         xr_module_renderer.ConfigInt[CONFIG_VR] = xr_vr;
-
-        // Recenter on the first frame
-        static bool first_frame = true;
-        if (first_frame) {
-            XrRendererRecenter(&xr_module_engine, &xr_module_renderer);
-            first_frame = false;
-        }
 
         // Reset framebuffer
         XrRendererBeginFrame(&xr_module_renderer, -1);
@@ -409,9 +502,11 @@ Java_com_winlator_xr_XrActivity_beginOverlay(JNIEnv *env, jobject obj) {
     return XrRendererBeginOverlay(&xr_module_engine, &xr_module_renderer);
 }
 
-JNIEXPORT void JNICALL Java_com_winlator_xr_XrActivity_endFrame(JNIEnv *env, jobject obj) {
+JNIEXPORT jint JNICALL Java_com_winlator_xr_XrActivity_submitFrame(JNIEnv *env, jobject obj, jboolean overlayOnly) {
     XrRendererEndFrame(&xr_module_renderer);
-    XrRendererFinishFrame(&xr_module_engine, &xr_module_renderer);
+    const int content = XrRendererFinishFrame(&xr_module_engine, &xr_module_renderer, overlayOnly);
+    retire_spaces();
+    return content;
 }
 
 JNIEXPORT jfloatArray JNICALL Java_com_winlator_xr_XrActivity_getAxes(JNIEnv *env, jobject obj) {
@@ -483,10 +578,8 @@ JNIEXPORT jfloatArray JNICALL Java_com_winlator_xr_XrActivity_getAxes(JNIEnv *en
     data[count++] = xr_module_input.SqueezeLeft; //L_SQUEEZE
     data[count++] = xr_module_input.SqueezeRight; //R_SQUEEZE
 
-    jfloat values[count];
-    memcpy(values, data, count * sizeof(float));
     jfloatArray output = env->NewFloatArray(count);
-    env->SetFloatArrayRegion(output, (jsize) 0, (jsize) count, values);
+    if (output) env->SetFloatArrayRegion(output, 0, count, data);
     return output;
 }
 
@@ -519,10 +612,8 @@ Java_com_winlator_xr_XrActivity_getButtons(JNIEnv *env, jobject obj) {
     data[count++] = l & (int) Rest; //L_THUMBREST
     data[count++] = r & (int) Rest; //R_THUMBREST
 
-    jboolean values[count];
-    memcpy(values, data, count * sizeof(jboolean));
     jbooleanArray output = env->NewBooleanArray(count);
-    env->SetBooleanArrayRegion(output, (jsize) 0, (jsize) count, values);
+    if (output) env->SetBooleanArrayRegion(output, 0, count, reinterpret_cast<const jboolean*>(data));
     return output;
 }
 
@@ -735,72 +826,58 @@ Java_com_winlator_xr_XrActivity_nativeSetFramesync(JNIEnv *env, jobject obj, jin
 }
 
 JNIEXPORT void JNICALL
-Java_com_winlator_xr_XrActivity_vibrateController(JNIEnv *env, jobject obj, int duration, int chan,
-                                                  float intensity) {
-    XrInputVibrate(&xr_module_input, duration, chan, intensity);
+Java_com_winlator_xr_XrActivity_applyVibration(JNIEnv *, jobject, jint hand, jlong duration,
+                                              jfloat amplitude, jfloat frequency) {
+    if (xr_initialized && xr_module_renderer.SessionActive)
+        XrInputVibrate(&xr_module_input, xr_module_engine.Session, hand, duration, amplitude, frequency);
 }
 
 JNIEXPORT void JNICALL
-Java_com_winlator_xr_XrActivity_addLocateSpace(JNIEnv *env, jobject thiz, jint a, jint b) {
-    std::pair<int, int> value;
-    value.first = a;
-    value.second = b;
-    xr_locate_spaces.push_back(value);
+Java_com_winlator_xr_XrActivity_setLocateSpaces(JNIEnv *env, jobject, jintArray pairs, jboolean previewEyes) {
+    // Only called on the GL thread after a complete space snapshot.
+    const jsize count = env->GetArrayLength(pairs) / 2;
+    xr_locate_spaces.resize(count);
+    xr_location_flags.assign(count, 0);
+    if (count) {
+        jint* ids = env->GetIntArrayElements(pairs, nullptr);
+        if (!ids) return;
+        for (jsize i = 0; i < count; ++i)
+            xr_locate_spaces[i] = {ids[2 * i], ids[2 * i + 1], {}, {}};
+        env->ReleaseIntArrayElements(pairs, ids, JNI_ABORT);
+    }
+    xr_module_renderer.PreviewEyes = previewEyes;
+    xr_spaces_updated = true;
 }
 
 JNIEXPORT void JNICALL
-Java_com_winlator_xr_XrActivity_clearLocateSpaces(JNIEnv *env, jobject thiz) {
-    xr_locate_spaces.clear();
-}
-
-JNIEXPORT jfloatArray JNICALL
-Java_com_winlator_xr_XrActivity_getPose(JNIEnv *env, jobject thiz, jint a, jint b) {
-    int count = 0;
-    float data[7];
-    std::pair<int, int> key;
-    key.first = a;
-    key.second = b;
-
-    if (xr_poses.find(key) != xr_poses.end()) {
-        XrPosef pose = xr_poses[key];
-        data[count++] = pose.position.x;
-        data[count++] = pose.position.y;
-        data[count++] = pose.position.z;
-        data[count++] = pose.orientation.x;
-        data[count++] = pose.orientation.y;
-        data[count++] = pose.orientation.z;
-        data[count++] = pose.orientation.w;
+Java_com_winlator_xr_XrActivity_writeTrackingFrame(JNIEnv *env, jobject, jbyteArray packet, jint offset,
+                                                   jboolean includeDisplay) {
+    if (!xr_initialized || !xr_module_renderer.SessionActive || !packet || offset < 0) return;
+    const size_t bytes = xr_locate_spaces.size() * sizeof(TrackingPose);
+    const jsize available = env->GetArrayLength(packet) - offset;
+    const size_t trailer = includeDisplay ? sizeof(TrackingFrame) + xr_location_flags.size() : 0;
+    if (available < 0 || (size_t)available != bytes + trailer) return;
+    if (bytes) env->SetByteArrayRegion(packet, offset, (jsize)bytes,
+                                      reinterpret_cast<const jbyte*>(xr_locate_spaces.data()));
+    if (includeDisplay) {
+        TrackingFrame frame = trackingFrame(xr_module_engine, xr_module_renderer);
+        // Keep the exact scaled frusta sent to the game alongside the poses
+        // indexed by the preview's sync pixel. The image arrives frames later.
+        // Like the guest, retain the last valid optics during tracking loss.
+        auto& preview = xr_module_renderer.LastPreviewFov;
+        if (frame.flags & TrackingFrame::Eyes) {
+            preview.Valid = true;
+            for (int i = 0; i < XrMaxNumEyes; ++i) preview.Eye[i] = frame.eyes[i].fov;
+        }
+        xr_module_renderer.PreviewFov[xr_module_renderer.FrameSync] = preview;
+        // Follow the fixed WXR8 display header with one location mask per
+        // pose. The WXR7 records and legacy text protocol remain unchanged.
+        frame.flags |= TrackingFrame::Locations;
+        offset += (jsize)bytes;
+        env->SetByteArrayRegion(packet, offset, sizeof(frame), reinterpret_cast<const jbyte*>(&frame));
+        if (!xr_location_flags.empty())
+            env->SetByteArrayRegion(packet, offset + sizeof(frame), (jsize)xr_location_flags.size(), xr_location_flags.data());
     }
-
-    jfloat values[count];
-    memcpy(values, data, count * sizeof(float));
-    jfloatArray output = env->NewFloatArray(count);
-    env->SetFloatArrayRegion(output, (jsize) 0, (jsize) count, values);
-    return output;
-}
-
-JNIEXPORT jfloatArray JNICALL
-Java_com_winlator_xr_XrActivity_getPoseVelocity(JNIEnv *env, jobject thiz, jint a, jint b) {
-    int count = 0;
-    float data[7];
-    std::pair<int, int> key;
-    key.first = a;
-    key.second = b;
-
-    if (xr_velocities.find(key) != xr_velocities.end()) {
-        XrSpaceVelocity velocity = xr_velocities[key];
-        data[count++] = (float)velocity.velocityFlags;
-        data[count++] = velocity.linearVelocity.x;
-        data[count++] = velocity.linearVelocity.y;
-        data[count++] = velocity.linearVelocity.z;
-        data[count++] = velocity.angularVelocity.x;
-        data[count++] = velocity.angularVelocity.y;
-        data[count++] = velocity.angularVelocity.z;
-    }
-
-    jfloatArray output = env->NewFloatArray(count);
-    env->SetFloatArrayRegion(output, (jsize) 0, (jsize) count, data);
-    return output;
 }
 
 JNIEXPORT jfloat JNICALL
@@ -824,20 +901,20 @@ Java_com_winlator_xr_XrActivity_increaseReferenceSpacesOffset(JNIEnv *env, jobje
     offset.orientation.w = 1;
     xr_camera_offset = XrVector3fAdd(xr_camera_offset, offset.position);
 
-    for (auto it = xr_info.begin(); it != xr_info.end(); ++it) {
-        int space = it->first;
+    for (auto& it : xr_spaces) {
+        GuestSpace& space = it.second;
         XrSpace output = {};
-        XrReferenceSpaceCreateInfo space_info = it->second;
-        if (space_info.referenceSpaceType == XR_REFERENCE_SPACE_TYPE_VIEW) {
+        XrReferenceSpaceCreateInfo space_info = space.reference;
+        if (!space_info.type || space_info.referenceSpaceType == XR_REFERENCE_SPACE_TYPE_VIEW) {
             continue;
         }
         space_info.poseInReferenceSpace = XrPosefMultiply(space_info.poseInReferenceSpace, offset);
 
         XrReferenceSpaceCreateInfo recentered = stage_recentered(space_info);
-        xrCreateReferenceSpace(xr_module_engine.Session, &recentered, &output);
-        xrDestroySpace(xr_spaces[space]);
-        xr_info[space] = space_info;
-        xr_spaces[space] = output;
+        if (xrCreateReferenceSpace(xr_module_engine.Session, &recentered, &output) != XR_SUCCESS) continue;
+        xrDestroySpace(space.handle);
+        space.reference = space_info;
+        space.handle = output;
     }
 }
 
@@ -853,7 +930,7 @@ Java_com_winlator_xr_XrActivity_updateActionSpace(JNIEnv *env, jobject thiz, jin
                                                   jint grip, jfloat x, jfloat y, jfloat z,
                                                   jfloat qx, jfloat qy, jfloat qz, jfloat qw) {
     if (!xr_initialized) return;
-    if (xr_spaces.find(space) == xr_spaces.end()) {
+    if (!use_space(space)) {
         ALOGV("Creating action space %d", space);
         XrSpace output = {};
         XrActionSpaceCreateInfo space_info = {};
@@ -872,7 +949,7 @@ Java_com_winlator_xr_XrActivity_updateActionSpace(JNIEnv *env, jobject thiz, jin
             ALOGE("Failed to create action space %d", space);
             return;
         }
-        xr_spaces[space] = output;
+        xr_spaces[space] = {output, {}, true, false};
     }
 }
 
@@ -881,7 +958,7 @@ Java_com_winlator_xr_XrActivity_updateReferenceSpace(JNIEnv *env, jobject thiz, 
                                                      jint type, jfloat x, jfloat y, jfloat z,
                                                      jfloat qx, jfloat qy, jfloat qz, jfloat qw) {
     if (!xr_initialized) return;
-    if (xr_spaces.find(space) == xr_spaces.end()) {
+    if (!use_space(space)) {
         ALOGV("Creating reference space %d", space);
         XrSpace output = {};
         XrReferenceSpaceCreateInfo space_info = {};
@@ -900,8 +977,7 @@ Java_com_winlator_xr_XrActivity_updateReferenceSpace(JNIEnv *env, jobject thiz, 
             ALOGE("Failed to create reference space %d", space);
             return;
         }
-        xr_info[space] = space_info;
-        xr_spaces[space] = output;
+        xr_spaces[space] = {output, space_info, true, false};
     }
 }
 

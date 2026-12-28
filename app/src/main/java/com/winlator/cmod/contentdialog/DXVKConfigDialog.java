@@ -153,9 +153,8 @@ public class DXVKConfigDialog extends ContentDialog {
         envVars.put("DXVK_LOG_LEVEL", "none");
 
         File rootDir = ImageFs.find(context).getRootDir();
-        File dxvkConfigFile = new File(rootDir, ImageFs.CONFIG_PATH+"/dxvk.conf");
 
-        String content = "\"";
+        String content = "";
         String maxDeviceMemory = config.get("maxDeviceMemory");
         if (!maxDeviceMemory.isEmpty() && !maxDeviceMemory.equals("0")) {
             content += "dxgi.maxDeviceMemory = "+maxDeviceMemory+';';
@@ -163,30 +162,24 @@ public class DXVKConfigDialog extends ContentDialog {
         }
 
         String framerate = config.get("framerate");
-        if (framerate.isEmpty() || framerate.equals("0")) {
-            framerate = "" + frameLimit;
+        if (framerate.isEmpty() || framerate.equals("0"))
+            framerate = frameLimit > 0 ? Integer.toString(frameLimit) : "";
+        if (!framerate.isEmpty()) {
+            content += "dxgi.maxFrameRate = "+framerate+';';
+            content += "d3d9.maxFrameRate = "+framerate+';';
+            envVars.put("DXVK_FRAME_RATE", framerate);
         }
-        content += "dxgi.maxFrameRate = "+framerate+';';
-        content += "d3d9.maxFrameRate = "+framerate+';';
-        envVars.put("DXVK_FRAME_RATE", framerate);
 
         String async = config.get("async");
         if (!async.isEmpty() && !async.equals("0"))
-//            content += "dxvk.enableAsync = True;";
             envVars.put("DXVK_ASYNC", "1");
 
         String asyncCache = config.get("asyncCache");
         if (!asyncCache.isEmpty() && !asyncCache.equals("0"))
-//            content += "dxvk.gplAsyncCache = True;";
             envVars.put("DXVK_GPLASYNCCACHE", "1");
-        content = content + '\"';
 
-//        FileUtils.delete(dxvkConfigFile);
-//        if (!content.isEmpty() && FileUtils.writeString(dxvkConfigFile, content)) {
-//            envVars.put("DXVK_CONFIG_FILE", rootDir + ImageFs.CONFIG_PATH+"/dxvk.conf");
-//        }
         envVars.put("DXVK_CONFIG_FILE", rootDir + ImageFs.CONFIG_PATH+"/dxvk.conf");
-        envVars.put("DXVK_CONFIG", content);
+        if (!content.isEmpty()) envVars.put("DXVK_CONFIG", "\"" + content + "\"");
     }
 
     private void loadDxvkVersionSpinner(ContentsManager manager, Spinner spinner, boolean isArm64) {

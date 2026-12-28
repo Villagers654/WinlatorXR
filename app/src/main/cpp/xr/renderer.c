@@ -17,7 +17,6 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-#include <malloc.h>
 #include <assert.h>
 #include <string.h>
 #include <math.h>
@@ -122,31 +121,10 @@ void XrRendererInit(struct XrEngine* engine, struct XrRenderer* renderer)
     memcpy(renderer->ConfigInt, config_int, sizeof(config_int));
     renderer->RecenterPending = true;
 
-    uint32_t num_spaces = 0;
-    OXR(xrEnumerateReferenceSpaces(engine->Session, 0, &num_spaces, NULL));
-    XrReferenceSpaceType* spaces = (XrReferenceSpaceType*)malloc(num_spaces * sizeof(XrReferenceSpaceType));
-    OXR(xrEnumerateReferenceSpaces(engine->Session, num_spaces, &num_spaces, spaces));
-
-    for (uint32_t i = 0; i < num_spaces; i++)
-    {
-        if (spaces[i] == XR_REFERENCE_SPACE_TYPE_STAGE)
-        {
-            renderer->StageSupported = true;
-            break;
-        }
-    }
-
-    free(spaces);
-
-    if (engine->CurrentSpace == XR_NULL_HANDLE)
-    {
-        XrRendererRecenter(engine, renderer);
-    }
-
-    renderer->Projections = (XrView*)(malloc(XrMaxNumEyes * sizeof(XrView)));
+    renderer->ConfigInt[CONFIG_FRAMESYNC_A] = 0;
     for (int eye = 0; eye < XrMaxNumEyes; eye++) {
-        memset(&renderer->Projections[eye], 0, sizeof(XrView));
         renderer->Projections[eye].type = XR_TYPE_VIEW;
+        renderer->PreviewSync[eye] = -1;
     }
 
     // Create framebuffers.
@@ -186,8 +164,19 @@ void XrRendererDestroy(struct XrEngine* engine, struct XrRenderer* renderer)
         XrFramebufferDestroy(&renderer->Overlay);
         renderer->OverlayCreated = false;
     }
-    free(renderer->Projections);
     renderer->Initialized = false;
+}
+
+static void update_stage_bounds(struct XrEngine* engine, struct XrRenderer* renderer)
+{
+    XrExtent2Df bounds = {};
+    // XR_SPACE_BOUNDS_UNAVAILABLE is a success code, but has no usable dimensions.
+    if (engine->FloorType == XR_REFERENCE_SPACE_TYPE_STAGE &&
+        xrGetReferenceSpaceBoundsRect(engine->Session, XR_REFERENCE_SPACE_TYPE_STAGE, &bounds) == XR_SUCCESS &&
+        bounds.width > 0 && bounds.height > 0 && isfinite(bounds.width) && isfinite(bounds.height))
+        renderer->StageBounds = bounds;
+    else
+        renderer->StageBounds = (XrExtent2Df){0};
 }
 
 bool XrRendererInitFrame(struct XrEngine* engine, struct XrRenderer* renderer)
@@ -203,7 +192,7 @@ bool XrRendererInitFrame(struct XrEngine* engine, struct XrRenderer* renderer)
     }
 
     update_passthrough(engine, renderer);
-    XrEngineWaitForFrame(engine);
+    if (!XrEngineWaitForFrame(engine)) return false;
 
     XrViewLocateInfo projection_info = {};
     projection_info.type = XR_TYPE_VIEW_LOCATE_INFO;
@@ -217,45 +206,46 @@ bool XrRendererInitFrame(struct XrEngine* engine, struct XrRenderer* renderer)
     uint32_t projection_capacity = XrMaxNumEyes;
     uint32_t projection_count = projection_capacity;
 
-    OXR(xrLocateViews(engine->Session, &projection_info, &view_state, projection_capacity,
-                      &projection_count, renderer->Projections));
-    return true;
-}
+    XrResult result;
+    OXR(result = xrLocateViews(engine->Session, &projection_info, &view_state, projection_capacity,
+                               &projection_count, renderer->Projections));
+    renderer->ViewStateFlags = XR_SUCCEEDED(result) && projection_count == XrMaxNumEyes ?
+                               view_state.viewStateFlags : 0;
 
-void XrRendererLockFrame(struct XrEngine* engine, struct XrRenderer* renderer) {
-    // Get the HMD pose, predicted for the middle of the time period during which
-    // the new eye images will be displayed. The number of frames predicted ahead
-    // depends on the pipeline depth of the engine and the synthesis rate.
-    // The better the prediction, the less black will be pulled in at the edges.
     XrFrameBeginInfo begin_frame_info = {};
     begin_frame_info.type = XR_TYPE_FRAME_BEGIN_INFO;
-    begin_frame_info.next = NULL;
-    OXR(xrBeginFrame(engine->Session, &begin_frame_info));
+    OXR(result = xrBeginFrame(engine->Session, &begin_frame_info));
+    if (XR_FAILED(result)) return false;
 
     float fovx = 0;
     float fovy = 0;
     renderer->FrameSync = renderer->FrameSync + XrFrameSyncStep;
     if (renderer->FrameSync >= XrMaxFrameSync) renderer->FrameSync = 0;
     for (int eye = 0; eye < XrMaxNumEyes; eye++) {
-        fovx += fabs(renderer->Projections[eye].fov.angleDown - renderer->Projections[eye].fov.angleUp) / 2.0f;
-        fovy += fabs(renderer->Projections[eye].fov.angleRight - renderer->Projections[eye].fov.angleLeft) / 2.0f;
+        fovx += fabsf(renderer->Projections[eye].fov.angleRight - renderer->Projections[eye].fov.angleLeft) / 2.0f;
+        fovy += fabsf(renderer->Projections[eye].fov.angleUp - renderer->Projections[eye].fov.angleDown) / 2.0f;
         memcpy(&renderer->InvertedViewPose[eye][renderer->FrameSync], &renderer->Projections[eye].pose, sizeof(XrPosef));
     }
     // Ensure there is enough overlap for late reprojection
     renderer->FovScale = renderer->ConfigFloat[CONFIG_VIEWPORT_FOV_SCALE];
-    if (renderer->FovScale > 0.1f) {
-        fovx *= renderer->FovScale;
-        fovy *= renderer->ConfigFloat[CONFIG_VIEWPORT_FOV_SCALE_Y];
-    }
+    if (fovx * renderer->FovScale < M_PI) fovx *= renderer->FovScale;
+    float scale_y = renderer->ConfigFloat[CONFIG_VIEWPORT_FOV_SCALE_Y];
+    if (fovy * scale_y < M_PI) fovy *= scale_y;
 
     XrSpaceLocation loc = {};
     loc.type = XR_TYPE_SPACE_LOCATION;
-    OXR(xrLocateSpace(engine->HeadSpace, engine->StageSpace, engine->PredictedDisplayTime, &loc));
-    renderer->HmdStage = loc.pose;
+    XrSpace floor = engine->FloorSpace ? engine->FloorSpace : engine->CurrentSpace;
+    OXR(result = xrLocateSpace(engine->HeadSpace, floor, engine->PredictedDisplayTime, &loc));
+    const XrSpaceLocationFlags valid = XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT;
+    bool head_valid = XR_SUCCEEDED(result) && (loc.locationFlags & valid) == valid;
+    if (head_valid) renderer->HmdStage = loc.pose;
 
     // Tell the game only once the poses include the recenter, or it offsets from stale ones
-    if (renderer->RecenterEventPending && engine->PredictedDisplayTime >= renderer->RecenterChangeTime)
+    if (renderer->RecenterEventPending && engine->PredictedDisplayTime >= renderer->RecenterChangeTime &&
+        (head_valid || engine->FloorType != XR_REFERENCE_SPACE_TYPE_STAGE))
     {
+        update_stage_bounds(engine, renderer);
+        renderer->RecenterPending = true;
         renderer->RecenterCount++;
         renderer->RecenterEventPending = false;
     }
@@ -268,6 +258,7 @@ void XrRendererLockFrame(struct XrEngine* engine, struct XrRenderer* renderer) {
     renderer->OverlayRendered = false;
     renderer->LayerCount = 0;
     memset(renderer->Layers, 0, sizeof(XrCompositorLayer) * XrMaxLayerCount);
+    return true;
 }
 
 // The overlay is addressed as one index past the eye framebuffers
@@ -357,7 +348,7 @@ bool XrRendererBeginOverlay(struct XrEngine* engine, struct XrRenderer* renderer
     return renderer->ConfigInt[CONFIG_CURRENT_FBO] == XrOverlayFbo;
 }
 
-void XrRendererFinishFrame(struct XrEngine* engine, struct XrRenderer* renderer)
+int XrRendererFinishFrame(struct XrEngine* engine, struct XrRenderer* renderer, bool overlay_only)
 {
     // A 360 panorama sits behind everything else. It is opaque, so passthrough wins where
     // both are on: seeing the room is the more specific request, and an opaque sphere over
@@ -568,6 +559,7 @@ void XrRendererFinishFrame(struct XrEngine* engine, struct XrRenderer* renderer)
     int direct_quad_count = 0;
     struct XrFramebuffer* framebuffer = &renderer->Framebuffer[0];
     XrDirectOpaqueEyes = renderer->PassthroughRunning;
+    int content = 0;
     bool direct = renderer->ConfigInt[CONFIG_VR] &&
                   XrDirectBuildLayer(engine->Session, &direct_layer, direct_views, direct_quads, &direct_quad_count);
     if (direct)
@@ -577,12 +569,17 @@ void XrRendererFinishFrame(struct XrEngine* engine, struct XrRenderer* renderer)
         // Sharpened like the screen: the eyes are often rendered below the headset's resolution
         direct_layer.next = layer_settings_chain;
         // PC VR frames from the direct transport replace the preview window's, the game's quads on top
-        if (direct_layer.viewCount) renderer->Layers[renderer->LayerCount++].projection = direct_layer;
+        if (direct_layer.viewCount) {
+            renderer->Layers[renderer->LayerCount++].projection = direct_layer;
+            content |= XR_FRAME_DIRECT_STEREO;
+        }
+        if (direct_quad_count) content |= XR_FRAME_DIRECT_PANEL;
         for (int i = 0; i < direct_quad_count; i++) renderer->Layers[renderer->LayerCount++].quad = direct_quads[i];
     }
-    if (!screen_ready)
+    // The first Direct frame can arrive after Java drew the desktop. Only
+    // composite a screen drawn as an overlay on top of the game's layers.
+    if (!screen_ready || (direct && !overlay_only))
     {
-        // The screen may be skipped for direct frames, or an image may still be busy.
         if (renderer->ConfigInt[CONFIG_VR])
             renderer->ConfigFloat[CONFIG_MENU_YAW] = renderer->HmdOrientation.y;
     }
@@ -590,6 +587,7 @@ void XrRendererFinishFrame(struct XrEngine* engine, struct XrRenderer* renderer)
     {
         // Under direct frames this only carries the XR menu and FPS panel, laid over them
         renderer->ConfigFloat[CONFIG_MENU_YAW] = renderer->HmdOrientation.y;
+        bool stereo_preview = !direct && !overlay_only && renderer->PreviewEyes && renderer->ConfigInt[CONFIG_SBS];
 
         for (int eye = 0; eye < XrMaxNumEyes; eye++)
         {
@@ -599,16 +597,18 @@ void XrRendererFinishFrame(struct XrEngine* engine, struct XrRenderer* renderer)
             // The sync pixel comes from the game window, which is not drawn under direct frames
             if (renderer->ConfigInt[CONFIG_FRAMESYNC] && !direct)
             {
-                static int framesync[2] = {};
                 int targetFBO = renderer->ConfigInt[CONFIG_FRAMESYNC_B] > 0 ? 1 : 0;
-                if ((renderer->ConfigInt[CONFIG_FRAMESYNC_G] < 1) && (renderer->ConfigInt[CONFIG_FRAMESYNC_A] > 0))
+                int sync = renderer->ConfigInt[CONFIG_FRAMESYNC_R];
+                if ((unsigned)sync < XrMaxFrameSync && renderer->ConfigInt[CONFIG_FRAMESYNC_G] < 1 &&
+                    renderer->ConfigInt[CONFIG_FRAMESYNC_A] > 0)
                 {
-                    framesync[targetFBO] = renderer->ConfigInt[CONFIG_FRAMESYNC_R];
+                    renderer->PreviewSync[targetFBO] = sync;
                 }
-                frame = renderer->ConfigInt[CONFIG_AER] ? framesync[eye] : framesync[0];
+                frame = renderer->PreviewSync[renderer->ConfigInt[CONFIG_AER] ? eye : 0];
             }
 
-            XrPosef pose = renderer->InvertedViewPose[0][frame];
+            // The sync pixel may be unavailable while the color mapping warms up.
+            if (frame < 0 || (stereo_preview && !renderer->PreviewFov[frame].Valid)) frame = renderer->FrameSync;
             if (renderer->ConfigInt[CONFIG_SBS] && (eye == 1))
             {
                 x += w;
@@ -616,8 +616,9 @@ void XrRendererFinishFrame(struct XrEngine* engine, struct XrRenderer* renderer)
 
             memset(&projection_layer_elements[eye], 0, sizeof(XrCompositionLayerProjectionView));
             projection_layer_elements[eye].type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
-            projection_layer_elements[eye].pose = pose;
-            projection_layer_elements[eye].fov = fov;
+            projection_layer_elements[eye].pose = renderer->InvertedViewPose[stereo_preview ? eye : 0][frame];
+            projection_layer_elements[eye].fov = stereo_preview && renderer->PreviewFov[frame].Valid
+                                                 ? renderer->PreviewFov[frame].Eye[eye] : fov;
 
             memset(&projection_layer_elements[eye].subImage, 0, sizeof(XrSwapchainSubImage));
             projection_layer_elements[eye].subImage.swapchain = framebuffer->Handle;
@@ -638,6 +639,7 @@ void XrRendererFinishFrame(struct XrEngine* engine, struct XrRenderer* renderer)
         projection_layer.views = projection_layer_elements;
 
         renderer->Layers[renderer->LayerCount++].projection = projection_layer;
+        if (stereo_preview) content |= XR_FRAME_STEREO_PREVIEW;
     } else if (renderer->ConfigInt[CONFIG_VIEWPORT_CURVED]) {
         // Setup the cylinder layer
         XrCompositionLayerCylinderKHR cylinder_layer = {};
@@ -778,9 +780,11 @@ void XrRendererFinishFrame(struct XrEngine* engine, struct XrRenderer* renderer)
     end_frame_info.type = XR_TYPE_FRAME_END_INFO;
     end_frame_info.displayTime = engine->PredictedDisplayTime;
     end_frame_info.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-    end_frame_info.layerCount = renderer->LayerCount;
-    end_frame_info.layers = layers;
-    OXR(xrEndFrame(engine->Session, &end_frame_info));
+    end_frame_info.layerCount = engine->ShouldRender ? renderer->LayerCount : 0;
+    end_frame_info.layers = end_frame_info.layerCount ? layers : NULL;
+    XrResult result;
+    OXR(result = xrEndFrame(engine->Session, &end_frame_info));
+    return result == XR_SUCCESS && end_frame_info.layerCount ? content : 0;
 }
 
 void XrRendererBindFramebuffer(struct XrRenderer* renderer)
@@ -873,60 +877,6 @@ void XrRendererClearEnvironment(struct XrRenderer* renderer)
     }
 }
 
-void XrRendererRecenter(struct XrEngine* engine, struct XrRenderer* renderer)
-{
-    // Calculate recenter reference
-    XrReferenceSpaceCreateInfo space_info = {};
-    space_info.type = XR_TYPE_REFERENCE_SPACE_CREATE_INFO;
-    space_info.poseInReferenceSpace.orientation.w = 1.0f;
-    if (engine->CurrentSpace != XR_NULL_HANDLE)
-    {
-        XrSpaceLocation loc = {};
-        loc.type = XR_TYPE_SPACE_LOCATION;
-        OXR(xrLocateSpace(engine->HeadSpace, engine->CurrentSpace,
-                          engine->PredictedDisplayTime, &loc));
-        renderer->HmdOrientation = XrQuaternionfEulerAngles(loc.pose.orientation);
-
-        renderer->ConfigFloat[CONFIG_RECENTER_YAW] += renderer->HmdOrientation.y;
-        float renceter_yaw = ToRadians(renderer->ConfigFloat[CONFIG_RECENTER_YAW]);
-        space_info.poseInReferenceSpace.orientation.x = 0;
-        space_info.poseInReferenceSpace.orientation.y = sinf(renceter_yaw / 2);
-        space_info.poseInReferenceSpace.orientation.z = 0;
-        space_info.poseInReferenceSpace.orientation.w = cosf(renceter_yaw / 2);
-    }
-
-    // Delete previous space instances
-    if (engine->StageSpace != XR_NULL_HANDLE)
-    {
-        OXR(xrDestroySpace(engine->StageSpace));
-    }
-    if (engine->FakeSpace != XR_NULL_HANDLE)
-    {
-        OXR(xrDestroySpace(engine->FakeSpace));
-    }
-
-    // Create a default stage space to use if SPACE_TYPE_STAGE is not
-    // supported, or calls to xrGetReferenceSpaceBoundsRect fail.
-    space_info.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
-    memset(&space_info.poseInReferenceSpace, 0, sizeof(XrPosef));
-    space_info.poseInReferenceSpace.orientation.w = 1.0f;
-    OXR(xrCreateReferenceSpace(engine->Session, &space_info, &engine->FakeSpace));
-    ALOGV("Created fake stage space from local space with offset");
-    engine->CurrentSpace = engine->FakeSpace;
-
-    if (renderer->StageSupported)
-    {
-        space_info.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_STAGE;
-        memset(&space_info.poseInReferenceSpace, 0, sizeof(XrPosef));
-        space_info.poseInReferenceSpace.orientation.w = 1.0;
-        OXR(xrCreateReferenceSpace(engine->Session, &space_info, &engine->StageSpace));
-        ALOGV("Created stage space");
-    }
-
-    // Update menu orientation on next frame with valid head tracking
-    renderer->RecenterPending = true;
-}
-
 void XrRendererHandleSessionStateChanges(struct XrEngine* engine, struct XrRenderer* renderer, XrSessionState state)
 {
     if (state == XR_SESSION_STATE_READY)
@@ -942,6 +892,7 @@ void XrRendererHandleSessionStateChanges(struct XrEngine* engine, struct XrRende
         XrResult result;
         OXR(result = xrBeginSession(engine->Session, &session_begin_info));
         renderer->SessionActive = (result == XR_SUCCESS);
+        if (renderer->SessionActive) update_stage_bounds(engine, renderer);
         ALOGV("Session active = %d", renderer->SessionActive);
 
         if (renderer->SessionActive && engine->PlatformFlag[PLATFORM_EXTENSION_REFRESHRATE])
@@ -949,7 +900,6 @@ void XrRendererHandleSessionStateChanges(struct XrEngine* engine, struct XrRende
             PFN_xrRequestDisplayRefreshRateFB xrRequestDisplayRefreshRateFB = NULL;
             if (LOAD_XR_PROC(xrRequestDisplayRefreshRateFB))
             {
-                OXR(xrRequestDisplayRefreshRateFB(engine->Session, 72.0f));
                 OXR(xrRequestDisplayRefreshRateFB(engine->Session, (float)renderer->ConfigInt[CONFIG_FRAMERATE]));
             }
         }
@@ -1021,7 +971,6 @@ void XrRendererHandleXrEvents(struct XrEngine* engine, struct XrRenderer* render
             case XR_TYPE_EVENT_DATA_PERF_SETTINGS_EXT:
                 break;
             case XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING:
-                XrRendererRecenter(engine, renderer);
                 renderer->RecenterChangeTime = ((XrEventDataReferenceSpaceChangePending*)base_event_handler)->changeTime;
                 renderer->RecenterEventPending = true;
                 break;
@@ -1033,6 +982,7 @@ void XrRendererHandleXrEvents(struct XrEngine* engine, struct XrRenderer* render
                 {
                     case XR_SESSION_STATE_FOCUSED:
                         renderer->SessionFocused = true;
+                        update_stage_bounds(engine, renderer);
                         break;
                     case XR_SESSION_STATE_VISIBLE:
                         renderer->SessionFocused = false;

@@ -28,8 +28,24 @@ import com.winlator.xr.api.XrAPI;
 import com.winlator.xr.api.XrInterface;
 
 import java.util.Vector;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 
 public class XrHaptics {
+    private static final class Pulse {
+        final long duration;
+        final float amplitude;
+        final float frequency;
+        final boolean fromGame;
+
+        Pulse(long duration, float amplitude, float frequency, boolean fromGame) {
+            this.duration = duration;
+            this.amplitude = amplitude;
+            this.frequency = frequency;
+            this.fromGame = fromGame;
+        }
+    }
+
+    private final AtomicReferenceArray<Pulse> pending = new AtomicReferenceArray<>(2);
     private boolean isExternalHapticsRunning = false;
     private final float[] lastVibration = new float[2];
     private final Vector<HapticServiceClient> externalHapticsServiceClients = new Vector<>();
@@ -57,15 +73,36 @@ public class XrHaptics {
         }
     }
 
+    // UDP, UI and XInput can originate on different threads. The newest
+    // pulse or stop for each hand supersedes any earlier request.
+    public void queue(int hands, long duration, float amplitude, float frequency, boolean fromGame) {
+        Pulse pulse = new Pulse(duration, amplitude, frequency, fromGame);
+        for (int i = 0; i < haptics.length; i++) {
+            if ((hands & (1 << i)) != 0) pending.set(i, pulse);
+        }
+    }
+
     public void update(XrAPI xrAPI) {
         String[] sendEvent = defineHaptics(xrAPI);
         updateExternalHaptics(sendEvent);
     }
 
     private String[] defineHaptics(XrAPI xrAPI) {
+        XrActivity instance = XrActivity.getInstance();
         String[] sendEvent = {null, null};
         for (int i = 0; i < haptics.length; i++) {
             XrInterface.AppInput haptic = haptics[i];
+            Pulse pulse = pending.getAndSet(i, null);
+            if (pulse != null) {
+                instance.applyVibration(i, pulse.duration, pulse.amplitude, pulse.frequency);
+                if (pulse.fromGame) {
+                    lastVibration[i] = 0;
+                    if (xrAPI != null) xrAPI.setValue(haptic, 0);
+                    if (pulse.duration != 0 && pulse.amplitude > 0) sendEvent[i] = "pistol_fire";
+                }
+                continue;
+            }
+            if (xrAPI == null) continue;
             float value = xrAPI.getValue(haptic);
             if (value > 0.0f) {
                 // External haptics (scheme from Doom3Quest)
@@ -73,7 +110,7 @@ public class XrHaptics {
                     sendEvent[i] = value > 1 ? "shotgun_fire" : "pistol_fire";
                 }
                 // Controller haptics
-                XrActivity.getInstance().vibrateController(1, i, value);
+                instance.applyVibration(i, 1_000_000L, Math.min(value, 1.0f), 150.0f);
                 xrAPI.setValue(haptic, value - 0.1f);
                 lastVibration[i] = value;
             } else {

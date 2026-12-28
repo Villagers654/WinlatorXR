@@ -19,7 +19,7 @@
 
 /* Calls shared by the PE half (wxr_bridge.dll) and the native half
  * (wxr_bridge.so). Every field is fixed-size so the structs lay out the same
- * for an arm64ec or x64 caller and the aarch64 unixlib.
+ * for an i386, arm64ec or x64 caller and the aarch64 unixlib.
  */
 
 #ifndef WXR_BRIDGE_H
@@ -27,15 +27,24 @@
 
 #include <stdint.h>
 
-#define WXR_BRIDGE_ABI 5
+#define WXR_BRIDGE_ABI_LEGACY 5u
+#define WXR_BRIDGE_ABI 0x10005u  /* ABI 5 plus upload, release and capability negotiation */
+
+#define WXR_BRIDGE_CAP_GPU    0x1u
+#define WXR_BRIDGE_CAP_UPLOAD 0x2u
+#define WXR_BRIDGE_CAP_WAIT   0x4u
 
 enum wxr_bridge_call {
-    WXR_BRIDGE_INIT,            /* create the relay Vulkan device */
-    WXR_BRIDGE_IMPORT,          /* shared NT handle -> fd -> image on the relay device, plus an AHardwareBuffer */
+    WXR_BRIDGE_INIT,            /* negotiate Direct paths, try creating the relay Vulkan device */
+    WXR_BRIDGE_IMPORT,          /* allocate AHardwareBuffers and optionally import a shared NT texture */
     WXR_BRIDGE_COPY_READBACK,   /* copy the image into the AHardwareBuffer and check a test pattern on the CPU */
     WXR_BRIDGE_SUBMIT,          /* queue one layer's copy into the AHardwareBuffer, without waiting */
     WXR_BRIDGE_DUMP,            /* debugging: wait for the last copy and write one layer to a file */
-    WXR_BRIDGE_PRESENT,         /* copy a frame's views and send them to the app, with a sync fd each */
+    WXR_BRIDGE_PRESENT,         /* send the frame's views and quads together */
+    WXR_BRIDGE_UPLOAD,          /* copy one mapped D3D11 layer before PRESENT */
+    WXR_BRIDGE_RELEASE,         /* retire all layers of a swapchain image */
+    WXR_BRIDGE_WAIT,            /* wait for relay reads before reusing a shared source image */
+    WXR_BRIDGE_VERIFY_CLEAR,    /* read back opaque green from a newly shared render target */
     WXR_BRIDGE_CALL_COUNT
 };
 
@@ -82,10 +91,11 @@ struct wxr_bridge_init_args {
     uint32_t abi;               /* in: WXR_BRIDGE_ABI */
     int32_t  result;            /* out: 0 on success */
     char     message[256];      /* out: device name, or what failed */
+    uint32_t capabilities;      /* in: 0 for automatic or UPLOAD only; out: granted flags. Absent in ABI 5 */
 };
 
 struct wxr_bridge_import_args {
-    uint64_t nt_handle;         /* in: from IDXGIResource1::CreateSharedHandle */
+    uint64_t nt_handle;         /* in: from IDXGIResource1::CreateSharedHandle, or zero for UPLOAD */
     uint32_t width, height;     /* in */
     uint32_t layers;            /* in: array size */
     uint32_t vk_format;         /* in: VkFormat of the D3D11 texture */
@@ -93,6 +103,24 @@ struct wxr_bridge_import_args {
     uint32_t id;                /* out: slot for later calls */
     int32_t  result;            /* out: 0 on success */
     char     message[256];      /* out */
+};
+
+struct wxr_bridge_upload_args {
+    uint64_t pixels;            /* in: mapped address, zero extended on i386, valid for this call */
+    uint32_t id, layer;
+    uint32_t pitch;             /* in: bytes between source rows */
+    int32_t  result;            /* out: 0 on success */
+};
+
+struct wxr_bridge_release_args {
+    uint32_t id;
+    int32_t  result;            /* out: 0 on success */
+};
+
+struct wxr_bridge_wait_args {
+    uint64_t timeout_ns;        /* in: zero to poll */
+    uint32_t id;
+    int32_t  result;            /* out: VkResult, including VK_TIMEOUT */
 };
 
 struct wxr_bridge_submit_args {

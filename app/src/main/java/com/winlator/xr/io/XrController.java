@@ -127,7 +127,6 @@ public class XrController {
                 }
             } else primaryButtonPressTime = 0;
             lastDialogShown = System.currentTimeMillis();
-            instance.nativeSetUseVR(false);
             return false;
         }
         if (dialog != null) {
@@ -139,7 +138,6 @@ public class XrController {
             if (getButtonClicked(buttons, primaryRight)) instance.runOnUiThread(() -> dialog.onKeyAction(KeyEvent.KEYCODE_DPAD_RIGHT));
             if (getButtonClicked(buttons, primaryTrigger)) instance.runOnUiThread(() -> dialog.onKeyAction(KeyEvent.KEYCODE_ENTER));
             lastDialogShown = System.currentTimeMillis();
-            instance.nativeSetUseVR(false);
             return false;
         } else {
             if (System.currentTimeMillis() - lastDialogShown < 500) {

@@ -29,15 +29,21 @@
  * The fd is the driver's opaque fd, importable only by the same driver, so a
  * relay device on the same Turnip imports it and copies it into an
  * AHardwareBuffer, which the app process can import on any driver.
+ * When the Windows driver cannot share that texture (notably WoW64), the
+ * guest maps a staging texture and UPLOAD writes the same kind of buffer.
  */
 
 #include <dlfcn.h>
+#include <poll.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -59,15 +65,10 @@
 #include "wxr_bridge.h"
 #include "direct.h"   /* app/src/main/cpp/xr: the app side of the socket */
 
-/* The shipped Proton-11.0-2-arm64ec-1 numbers its requests three higher than the
- * branch headers (its win32u.so sends d3dkmt_object_open as 304), so build.sh
- * passes the number read from that binary. */
-#ifndef WXR_REQ_D3DKMT_OBJECT_OPEN
-#define WXR_REQ_D3DKMT_OBJECT_OPEN REQ_d3dkmt_object_open
-#endif
-
-#define MAX_LAYERS 2
-#define MAX_SLOTS 64  /* never freed yet: swapchains recreated across session restarts use new slots */
+#define MAX_LAYERS WXR_DIRECT_MAX_LAYERS
+#define MAX_SLOTS WXR_DIRECT_MAX_SLOTS
+_Static_assert(WXR_BRIDGE_MAX_VIEWS == WXR_DIRECT_MAX_VIEWS && WXR_BRIDGE_MAX_QUADS == WXR_DIRECT_MAX_QUADS,
+               "bridge and socket layer counts must agree");
 
 static struct {
     void* library;
@@ -76,32 +77,57 @@ static struct {
     VkDevice device;
     VkQueue queue;
     uint32_t family;
+    VkFormatFeatureFlags rgba_features;
     VkCommandPool pool;
     int sock;                   /* connection to the app, or -1 */
-} g;
+    bool initialized;
+    bool async_copy;
+    bool format_list;
+} g = { .sock = -1 };
+
+struct destination {
+    AHardwareBuffer* buffer;
+    VkImage image;
+    VkDeviceMemory memory;
+};
 
 static struct slot {
-    VkImage src, dst[MAX_LAYERS];
-    VkDeviceMemory src_memory, dst_memory[MAX_LAYERS];
-    AHardwareBuffer* buffer[MAX_LAYERS];   /* one per eye */
-    uint32_t width, height, layers;
+    VkImage src;
+    VkDeviceMemory src_memory;
+    struct destination dst[MAX_LAYERS];   /* one per eye */
+    uint32_t id, width, height, layers;
+    uint32_t row_bytes;                  /* unpadded size of a guest upload row */
+    uint32_t uploaded, in_use, orphaned;  /* layer masks for upload and consumer ownership */
+    bool retired;                         /* waiting on a final GPU copy */
     VkFormat format;
-    VkCommandBuffer cmd[MAX_LAYERS];   /* SUBMIT's, re-recorded each frame */
-    VkFence fence[MAX_LAYERS];         /* signalled once that layer's copy has finished */
     VkSemaphore done[MAX_LAYERS];      /* PRESENT's copy signals it; exported to the app as a sync fd */
 } g_slots[MAX_SLOTS];
-static uint32_t g_slot_count;
+
+/* The ID includes a generation. Reusing an index can never silently retarget
+ * a frame that was queued before the old swapchain was destroyed. */
+static struct slot* find_slot(uint32_t id)
+{
+    struct slot* s = &g_slots[id % MAX_SLOTS];
+    return s->layers && !s->retired && s->id == id ? s : NULL;
+}
 
 #define VK_FN(name) static PFN_##name p##name
 VK_FN(vkGetInstanceProcAddr);
 VK_FN(vkCreateInstance);
 VK_FN(vkEnumeratePhysicalDevices);
+VK_FN(vkDestroyInstance);
+VK_FN(vkGetPhysicalDeviceExternalSemaphoreProperties);
+VK_FN(vkGetPhysicalDeviceFormatProperties);
 VK_FN(vkGetPhysicalDeviceProperties);
 VK_FN(vkGetPhysicalDeviceQueueFamilyProperties);
 VK_FN(vkGetPhysicalDeviceMemoryProperties);
 VK_FN(vkEnumerateDeviceExtensionProperties);
 VK_FN(vkCreateDevice);
 VK_FN(vkGetDeviceProcAddr);
+VK_FN(vkDestroyDevice);
+VK_FN(vkDestroySemaphore);
+VK_FN(vkDestroyImage);
+VK_FN(vkFreeMemory);
 VK_FN(vkGetDeviceQueue);
 VK_FN(vkCreateCommandPool);
 VK_FN(vkAllocateCommandBuffers);
@@ -134,7 +160,8 @@ static int fail(char* message, const char* fmt, ...)
     return -1;
 }
 
-static int app_send_buffer(uint32_t id, uint32_t layer);
+static int app_send_buffer(struct slot* s, uint32_t layer);
+static int app_send(const void* data, size_t size, const int* fds, int fd_count);
 
 /* ------------------------------------------------ NT handle -> host fd */
 
@@ -147,7 +174,6 @@ static int shared_handle_to_fd(HANDLE shared, char* message)
 
     SERVER_START_REQ( d3dkmt_object_open )
     {
-        __req.u.req.request_header.req = WXR_REQ_D3DKMT_OBJECT_OPEN;
         req->type = D3DKMT_RESOURCE;
         req->global = 0;
         req->handle = wine_server_obj_handle( shared );
@@ -187,102 +213,120 @@ static uint32_t pick_memory_type(uint32_t bits, VkMemoryPropertyFlags wanted)
     return UINT32_MAX;
 }
 
-static NTSTATUS bridge_init(void* data)
+static int init_gpu(char* message)
 {
-    static const char* extensions[] = {
-        "VK_KHR_external_memory_fd",
-        "VK_ANDROID_external_memory_android_hardware_buffer",
-        "VK_EXT_queue_family_foreign",
-        "VK_KHR_external_semaphore_fd",
+    const char* extensions[] = {
+        VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
+        VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME,
+        VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME,
+        VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME,
+        VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME,
     };
-    struct wxr_bridge_init_args* args = data;
     VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO };
     VkInstanceCreateInfo instance_info = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
     VkPhysicalDeviceProperties props;
-    VkQueueFamilyProperties families[8];
-    VkExtensionProperties available[512];
-    uint32_t count = 1, family_count = 8, available_count = 512, i, j;
+    VkFormatProperties rgba;
+    VkQueueFamilyProperties* families;
+    VkExtensionProperties* available;
+    uint32_t count = 1, family_count = 0, available_count = 0, i, j;
     float priority = 1.0f;
     VkDeviceQueueCreateInfo queue_info = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO };
     VkDeviceCreateInfo device_info = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
     VkCommandPoolCreateInfo pool_info = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
     VkResult result;
 
-    args->result = -1;
-    if (args->abi != WXR_BRIDGE_ABI) {
-        fail(args->message, "ABI %u, bridge is %u", args->abi, WXR_BRIDGE_ABI);
-        return STATUS_SUCCESS;
-    }
-    if (!g.device) g.sock = -1;
-    if (g.device) {
-        args->result = 0;
-        return STATUS_SUCCESS;
-    }
-
     /* The same loader winevulkan resolves, so the same Turnip DXVK runs on. */
     g.library = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!g.library) g.library = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
-    if (!g.library) {
-        fail(args->message, "dlopen libvulkan: %s", dlerror());
-        return STATUS_SUCCESS;
-    }
+    if (!g.library) return fail(message, "dlopen libvulkan: %s", dlerror());
     pvkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(g.library, "vkGetInstanceProcAddr");
-    if (!pvkGetInstanceProcAddr) {
-        fail(args->message, "vkGetInstanceProcAddr missing");
-        return STATUS_SUCCESS;
-    }
+    if (!pvkGetInstanceProcAddr) return fail(message, "vkGetInstanceProcAddr missing");
 
-#define LOAD(inst, name) p##name = (PFN_##name)pvkGetInstanceProcAddr(inst, #name)
+#define LOAD(inst, name) \
+    if (!(p##name = (PFN_##name)pvkGetInstanceProcAddr(inst, #name))) return fail(message, #name " missing")
     LOAD(NULL, vkCreateInstance);
     app.apiVersion = VK_API_VERSION_1_1;
     app.pApplicationName = "wxr_bridge";
     instance_info.pApplicationInfo = &app;
-    if ((result = pvkCreateInstance(&instance_info, NULL, &g.instance))) {
-        fail(args->message, "vkCreateInstance: %d", result);
-        return STATUS_SUCCESS;
-    }
+    if ((result = pvkCreateInstance(&instance_info, NULL, &g.instance)))
+        return fail(message, "vkCreateInstance: %d", result);
+    LOAD(g.instance, vkDestroyInstance);
+    pvkGetPhysicalDeviceExternalSemaphoreProperties = (PFN_vkGetPhysicalDeviceExternalSemaphoreProperties)
+        pvkGetInstanceProcAddr(g.instance, "vkGetPhysicalDeviceExternalSemaphoreProperties");
     LOAD(g.instance, vkEnumeratePhysicalDevices);
     LOAD(g.instance, vkGetPhysicalDeviceProperties);
+    LOAD(g.instance, vkGetPhysicalDeviceFormatProperties);
     LOAD(g.instance, vkGetPhysicalDeviceQueueFamilyProperties);
     LOAD(g.instance, vkGetPhysicalDeviceMemoryProperties);
     LOAD(g.instance, vkEnumerateDeviceExtensionProperties);
     LOAD(g.instance, vkCreateDevice);
     LOAD(g.instance, vkGetDeviceProcAddr);
 
-    pvkEnumeratePhysicalDevices(g.instance, &count, &g.gpu);
-    if (!count) {
-        fail(args->message, "no physical device");
-        return STATUS_SUCCESS;
-    }
+    result = pvkEnumeratePhysicalDevices(g.instance, &count, &g.gpu);
+    if (result < 0 || !count) return fail(message, "no physical device");
     pvkGetPhysicalDeviceProperties(g.gpu, &props);
+    pvkGetPhysicalDeviceFormatProperties(g.gpu, VK_FORMAT_R8G8B8A8_UNORM, &rgba);
+    g.rgba_features = rgba.optimalTilingFeatures;
+    if (!(g.rgba_features & (VK_FORMAT_FEATURE_BLIT_DST_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT)))
+        return fail(message, "%s cannot transfer to RGBA8", props.deviceName);
 
-    pvkEnumerateDeviceExtensionProperties(g.gpu, NULL, &available_count, available);
+    /* Keep the GPU copy even on ICDs without sync-file export. They wait on
+     * the relay fence before sending, instead of exporting a semaphore. */
+    result = pvkEnumerateDeviceExtensionProperties(g.gpu, NULL, &available_count, NULL);
+    if (result || !available_count) return fail(message, "device extensions: %d", result);
+    available = calloc(available_count, sizeof(*available));
+    if (!available) return fail(message, "no memory for device extensions");
+    result = pvkEnumerateDeviceExtensionProperties(g.gpu, NULL, &available_count, available);
+    if (result) {
+        free(available);
+        return fail(message, "device extensions: %d", result);
+    }
     for (i = 0; i < sizeof(extensions) / sizeof(*extensions); i++) {
         for (j = 0; j < available_count; j++)
             if (!strcmp(available[j].extensionName, extensions[i])) break;
-        if (j == available_count) {
-            fail(args->message, "%s lacks %s", props.deviceName, extensions[i]);
-            return STATUS_SUCCESS;
+        if (!strcmp(extensions[i], VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME)) {
+            VkPhysicalDeviceExternalSemaphoreInfo info = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO };
+            VkExternalSemaphoreProperties support = { VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES };
+            info.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+            if (j < available_count && pvkGetPhysicalDeviceExternalSemaphoreProperties)
+                pvkGetPhysicalDeviceExternalSemaphoreProperties(g.gpu, &info, &support);
+            g.async_copy = !!(support.externalSemaphoreFeatures & VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT);
+            if (!g.async_copy) continue;
+        } else if (!strcmp(extensions[i], VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME)) {
+            g.format_list = j < available_count;
+            if (!g.format_list) continue;
+        } else if (j == available_count) {
+            free(available);
+            return fail(message, "%s lacks %s", props.deviceName, extensions[i]);
         }
+        extensions[device_info.enabledExtensionCount++] = extensions[i];
     }
+    free(available);
 
+    pvkGetPhysicalDeviceQueueFamilyProperties(g.gpu, &family_count, NULL);
+    families = calloc(family_count, sizeof(*families));
+    if (!families) return fail(message, "no memory for queue families");
     pvkGetPhysicalDeviceQueueFamilyProperties(g.gpu, &family_count, families);
     for (g.family = 0; g.family < family_count; g.family++)
-        if (families[g.family].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_TRANSFER_BIT)) break;
+        if (families[g.family].queueFlags & VK_QUEUE_GRAPHICS_BIT) break;
+    free(families);
 
+    if (g.family == family_count) return fail(message, "no graphics queue for blits");
     queue_info.queueFamilyIndex = g.family;
     queue_info.queueCount = 1;
     queue_info.pQueuePriorities = &priority;
     device_info.queueCreateInfoCount = 1;
     device_info.pQueueCreateInfos = &queue_info;
-    device_info.enabledExtensionCount = sizeof(extensions) / sizeof(*extensions);
     device_info.ppEnabledExtensionNames = extensions;
-    if ((result = pvkCreateDevice(g.gpu, &device_info, NULL, &g.device))) {
-        fail(args->message, "vkCreateDevice on %s: %d", props.deviceName, result);
-        return STATUS_SUCCESS;
-    }
+    if ((result = pvkCreateDevice(g.gpu, &device_info, NULL, &g.device)))
+        return fail(message, "vkCreateDevice on %s: %d", props.deviceName, result);
 
-#define LOADD(name) p##name = (PFN_##name)pvkGetDeviceProcAddr(g.device, #name)
+#define LOADD(name) \
+    if (!(p##name = (PFN_##name)pvkGetDeviceProcAddr(g.device, #name))) return fail(message, #name " missing")
+    LOADD(vkDestroyDevice);
+    LOADD(vkDestroySemaphore);
+    LOADD(vkDestroyImage);
+    LOADD(vkFreeMemory);
     LOADD(vkGetDeviceQueue);
     LOADD(vkCreateCommandPool);
     LOADD(vkAllocateCommandBuffers);
@@ -297,7 +341,10 @@ static NTSTATUS bridge_init(void* data)
     LOADD(vkQueueSubmit);
     LOADD(vkCreateFence);
     LOADD(vkCreateSemaphore);
-    LOADD(vkGetSemaphoreFdKHR);
+    if (g.async_copy) {
+        pvkGetSemaphoreFdKHR = (PFN_vkGetSemaphoreFdKHR)pvkGetDeviceProcAddr(g.device, "vkGetSemaphoreFdKHR");
+        if (!pvkGetSemaphoreFdKHR) g.async_copy = false;
+    }
     LOADD(vkWaitForFences);
     LOADD(vkDestroyFence);
     LOADD(vkCreateImage);
@@ -309,21 +356,176 @@ static NTSTATUS bridge_init(void* data)
     pvkGetDeviceQueue(g.device, g.family, 0, &g.queue);
     pool_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     pool_info.queueFamilyIndex = g.family;
-    pvkCreateCommandPool(g.device, &pool_info, NULL, &g.pool);
+    if ((result = pvkCreateCommandPool(g.device, &pool_info, NULL, &g.pool)))
+        return fail(message, "vkCreateCommandPool: %d", result);
 
-    snprintf(args->message, 256, "%s (API %u.%u.%u)", props.deviceName,
-             VK_VERSION_MAJOR(props.apiVersion), VK_VERSION_MINOR(props.apiVersion),
-             VK_VERSION_PATCH(props.apiVersion));
-    args->result = 0;
+    snprintf(message, 256, "%s (%s)", props.deviceName, g.async_copy ? "sync fd" : "relay fence");
+    return 0;
+}
+
+static NTSTATUS bridge_init(void* data)
+{
+    struct wxr_bridge_init_args* args = data;
+    static char device[256];
+    args->result = -1;
+    if (args->abi != WXR_BRIDGE_ABI && args->abi != WXR_BRIDGE_ABI_LEGACY)
+        return fail(args->message, "ABI %u, bridge is %u", args->abi, WXR_BRIDGE_ABI), STATUS_SUCCESS;
+    /* A per-game compatibility override must skip the relay driver probe
+     * altogether, including on drivers that fail inside device creation. */
+    const bool upload_only = args->abi == WXR_BRIDGE_ABI && args->capabilities == WXR_BRIDGE_CAP_UPLOAD;
+    if (!g.initialized) {
+        if (upload_only) {
+            snprintf(device, sizeof(device), "compatibility mode");
+        } else if (init_gpu(device)) {
+            if (g.device && pvkDestroyDevice) pvkDestroyDevice(g.device, NULL);
+            if (g.instance && pvkDestroyInstance) pvkDestroyInstance(g.instance, NULL);
+            if (g.library) dlclose(g.library);
+            g.device = VK_NULL_HANDLE;
+        }
+        g.initialized = true;
+    }
+    snprintf(args->message, sizeof(args->message), "%s%s", g.device ? "" : "CPU upload: ", device);
+    if (args->abi == WXR_BRIDGE_ABI) {
+        args->capabilities = WXR_BRIDGE_CAP_UPLOAD;
+        if (g.device && !upload_only) args->capabilities |= WXR_BRIDGE_CAP_GPU | WXR_BRIDGE_CAP_WAIT;
+        args->result = 0;
+    } else if (g.device) {
+        args->result = 0;
+    }
     return STATUS_SUCCESS;
 }
 
 /* ------------------------------------------------------------ import */
 
-static NTSTATUS bridge_import(void* data)
+/* All of one frame's copies share a command buffer and fence. Track the
+ * live slot indices so WAIT and RELEASE only wait for work using that image. */
+#define PRESENT_RING 4
+#define COPY_TIMEOUT_NS 100000000ull
+_Static_assert(MAX_SLOTS <= 64, "copy batch slot mask");
+static struct copy_batch {
+    VkCommandBuffer cmd;
+    VkFence fence;
+    uint64_t slots;
+} g_present[PRESENT_RING];
+
+static VkResult wait_slot(const struct slot* s, uint64_t timeout)
 {
-    struct wxr_bridge_import_args* args = data;
-    struct slot* s;
+    VkFence fences[PRESENT_RING];
+    uint32_t count = 0;
+    uint64_t bit = 1ull << (s->id % MAX_SLOTS);
+    for (unsigned i = 0; i < PRESENT_RING; i++)
+        if (g_present[i].slots & bit) fences[count++] = g_present[i].fence;
+    if (!count) return VK_SUCCESS;
+    VkResult result = pvkWaitForFences(g.device, count, fences, VK_TRUE, timeout);
+    /* One fence retires both eyes and any overlays in the same batch. */
+    if (result == VK_SUCCESS)
+        for (unsigned i = 0; i < PRESENT_RING; i++)
+            if (g_present[i].slots & bit) g_present[i].slots = 0;
+    return result;
+}
+
+static NTSTATUS bridge_wait(void* data)
+{
+    struct wxr_bridge_wait_args* args = data;
+    struct slot* s = find_slot(args->id);
+    args->result = s ? wait_slot(s, args->timeout_ns) : VK_ERROR_UNKNOWN;
+    return STATUS_SUCCESS;
+}
+
+static void free_destination(struct destination* dst)
+{
+    if (dst->image) pvkDestroyImage(g.device, dst->image, NULL);
+    if (dst->memory) pvkFreeMemory(g.device, dst->memory, NULL);
+    if (dst->buffer) AHardwareBuffer_release(dst->buffer);
+}
+
+static void free_slot(struct slot* s)
+{
+    uint32_t next_id = s->id + MAX_SLOTS;
+    if (next_id == UINT32_MAX) next_id = s->id % MAX_SLOTS;
+    for (uint32_t layer = 0; layer < s->layers; layer++) {
+        if (s->done[layer]) pvkDestroySemaphore(g.device, s->done[layer], NULL);
+        free_destination(&s->dst[layer]);
+    }
+    if (s->src) pvkDestroyImage(g.device, s->src, NULL);
+    if (s->src_memory) pvkFreeMemory(g.device, s->src_memory, NULL);
+    memset(s, 0, sizeof(*s));
+    s->id = next_id;
+}
+
+static NTSTATUS bridge_release(void* data)
+{
+    struct wxr_bridge_release_args* args = data;
+    struct wxr_direct_access release = { { WXR_DIRECT_RELEASE, sizeof(release) }, args->id };
+    struct slot* s = find_slot(args->id);
+    args->result = -1;
+    if (!s) return STATUS_SUCCESS;
+    if (g.sock >= 0) app_send(&release, sizeof(release), NULL, 0);
+    /* Never destroy in-flight command resources or block indefinitely on
+     * a stalled GPU. A later import can reclaim the index when it is idle. */
+    s->retired = true;
+    if (wait_slot(s, COPY_TIMEOUT_NS) == VK_SUCCESS) free_slot(s);
+    args->result = 0;
+    return STATUS_SUCCESS;
+}
+
+/* Both transports use single-layer RGBA8 buffers. Recreate the Vulkan
+ * import along with its buffer if a disconnect lost the last read fence. */
+static VkResult create_destination(const struct slot* s, struct destination* dst)
+{
+    AHardwareBuffer_Desc desc = { 0 };
+    desc.width = s->width;
+    desc.height = s->height;
+    desc.layers = 1;
+    desc.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
+    desc.usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT |
+                 AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN;
+    if (!s->src) desc.usage |= AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN;
+    if (AHardwareBuffer_allocate(&desc, &dst->buffer)) {
+        /* Gralloc may reject a buffer that is both CPU-writable and a GPU
+         * render target. The upload path can use ordinary mappable rows
+         * without GPU usage. A relay image still requires GPU access. */
+        if (s->src) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        desc.usage = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN;
+        if (AHardwareBuffer_allocate(&desc, &dst->buffer)) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    if (!s->src) return VK_SUCCESS;
+
+    VkResult result;
+    VkExternalMemoryImageCreateInfo external = { VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO };
+    VkImageCreateInfo image = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+    VkMemoryDedicatedAllocateInfo dedicated = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO };
+    VkMemoryAllocateInfo allocation = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+    VkAndroidHardwareBufferFormatPropertiesANDROID format_props = { VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID };
+    VkAndroidHardwareBufferPropertiesANDROID buffer_props = { VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID };
+    VkImportAndroidHardwareBufferInfoANDROID import_buffer = { VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID };
+
+    buffer_props.pNext = &format_props;
+    if ((result = pvkGetAndroidHardwareBufferPropertiesANDROID(g.device, dst->buffer, &buffer_props))) return result;
+
+    external.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
+    image.pNext = &external;
+    image.imageType = VK_IMAGE_TYPE_2D;
+    image.format = VK_FORMAT_R8G8B8A8_UNORM;
+    image.extent = (VkExtent3D){ s->width, s->height, 1 };
+    image.mipLevels = image.arrayLayers = 1;
+    image.samples = VK_SAMPLE_COUNT_1_BIT;
+    image.tiling = VK_IMAGE_TILING_OPTIMAL;
+    image.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    if ((result = pvkCreateImage(g.device, &image, NULL, &dst->image))) return result;
+
+    dedicated.image = dst->image;
+    import_buffer.pNext = &dedicated;
+    import_buffer.buffer = dst->buffer;
+    allocation.pNext = &import_buffer;
+    allocation.allocationSize = buffer_props.allocationSize;
+    allocation.memoryTypeIndex = pick_memory_type(buffer_props.memoryTypeBits, 0);
+    if ((result = pvkAllocateMemory(g.device, &allocation, NULL, &dst->memory))) return result;
+    return pvkBindImageMemory(g.device, dst->image, dst->memory, 0);
+}
+
+static int import_gpu(struct slot* s, const struct wxr_bridge_import_args* args, char* message)
+{
     int fd;
     off_t fd_size;
     uint32_t layer;
@@ -332,25 +534,26 @@ static NTSTATUS bridge_import(void* data)
     VkImageFormatListCreateInfo format_list = { VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO };
     VkImageCreateInfo image = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
     VkMemoryRequirements requirements;
+    VkFormatProperties source;
     VkMemoryDedicatedAllocateInfo dedicated = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO };
     VkImportMemoryFdInfoKHR import_fd = { VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR };
     VkMemoryAllocateInfo allocation = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
-    AHardwareBuffer_Desc desc = { 0 };
-    VkAndroidHardwareBufferFormatPropertiesANDROID format_props = { VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID };
-    VkAndroidHardwareBufferPropertiesANDROID buffer_props = { VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID };
-    VkImportAndroidHardwareBufferInfoANDROID import_buffer = { VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID };
 
-    args->result = -1;
-    if (!g.device) return fail(args->message, "bridge not initialised"), STATUS_SUCCESS;
-    if (g_slot_count == MAX_SLOTS) return fail(args->message, "out of slots"), STATUS_SUCCESS;
-    s = &g_slots[g_slot_count];
-    s->width = args->width;
-    s->height = args->height;
-    s->layers = args->layers ? args->layers : 1;
-    s->format = args->vk_format ? (VkFormat)args->vk_format : VK_FORMAT_R8G8B8A8_UNORM;
-
-    fd = shared_handle_to_fd((HANDLE)(uintptr_t)args->nt_handle, args->message);
-    if (fd < 0) return STATUS_SUCCESS;
+    if (!g.device) return fail(message, "GPU import unavailable");
+    pvkGetPhysicalDeviceFormatProperties(g.gpu, s->format, &source);
+    if (s->format == VK_FORMAT_R8G8B8A8_SRGB) {
+        if (!(source.optimalTilingFeatures & VK_FORMAT_FEATURE_TRANSFER_SRC_BIT) ||
+            !(g.rgba_features & VK_FORMAT_FEATURE_TRANSFER_DST_BIT))
+            return fail(message, "cannot copy sRGB to RGBA8");
+    } else if (!(source.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) ||
+               !(g.rgba_features & VK_FORMAT_FEATURE_BLIT_DST_BIT)) {
+        return fail(message, "cannot blit format %u to RGBA8", s->format);
+    }
+    if ((args->flags & WXR_BRIDGE_IMPORT_MUTABLE_FORMAT) &&
+        s->format != VK_FORMAT_R8G8B8A8_UNORM && s->format != VK_FORMAT_B8G8R8A8_UNORM)
+        return fail(message, "unknown mutable view list for format %u", s->format);
+    fd = shared_handle_to_fd((HANDLE)(uintptr_t)args->nt_handle, message);
+    if (fd < 0) return -1;
     fd_size = lseek(fd, 0, SEEK_END);
     lseek(fd, 0, SEEK_SET);
 
@@ -366,7 +569,7 @@ static NTSTATUS bridge_import(void* data)
         int is_bgra = s->format == VK_FORMAT_B8G8R8A8_UNORM;
         format_list.viewFormatCount = is_bgra ? 2 : 5;
         format_list.pViewFormats = is_bgra ? bgra : rgba;
-        external.pNext = &format_list;
+        if (g.format_list) external.pNext = &format_list;
         image.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
     }
     image.imageType = VK_IMAGE_TYPE_2D;
@@ -384,7 +587,7 @@ static NTSTATUS bridge_import(void* data)
     image.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if ((result = pvkCreateImage(g.device, &image, NULL, &s->src))) {
         close(fd);
-        return fail(args->message, "source vkCreateImage: %d", result), STATUS_SUCCESS;
+        return fail(message, "source vkCreateImage: %d", result);
     }
     pvkGetImageMemoryRequirements(g.device, s->src, &requirements);
 
@@ -393,80 +596,85 @@ static NTSTATUS bridge_import(void* data)
     import_fd.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
     import_fd.fd = fd;
     allocation.pNext = &import_fd;
-    /* An opaque-fd import must match the exporter's size, which the fd knows. */
-    allocation.allocationSize = fd_size > 0 ? (VkDeviceSize)fd_size : requirements.size;
+    /* A shared allocation can be padded beyond the dedicated image size.
+     * An unaligned file length can include the driver's metadata trailer,
+     * so use the image's Vulkan size in that case. */
+    allocation.allocationSize = requirements.size;
+    if (fd_size > 0 && (VkDeviceSize)fd_size > requirements.size &&
+        (VkDeviceSize)fd_size % requirements.alignment == 0)
+        allocation.allocationSize = (VkDeviceSize)fd_size;
     allocation.memoryTypeIndex = pick_memory_type(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     if ((result = pvkAllocateMemory(g.device, &allocation, NULL, &s->src_memory))) {
         close(fd);
-        return fail(args->message, "opaque-fd import: %d (fd size %lld, image needs %llu)", result,
-                    (long long)fd_size, (unsigned long long)requirements.size), STATUS_SUCCESS;
+        return fail(message, "opaque-fd import: %d (fd size %lld, image needs %llu)", result,
+                    (long long)fd_size, (unsigned long long)requirements.size);
     }
-    pvkBindImageMemory(g.device, s->src, s->src_memory, 0);
+    if ((result = pvkBindImageMemory(g.device, s->src, s->src_memory, 0)))
+        return fail(message, "source vkBindImageMemory: %d", result);
 
-    /* One single-layer RGBA8 buffer per layer: gralloc's layered buffers do not
-     * import into Vulkan here, and the app wants one buffer per eye anyway.
-     * RGBA8 always, since SUBMIT blits any other source format into it. */
-    if (s->layers > MAX_LAYERS) return fail(args->message, "%u layers, bridge takes %d", s->layers, MAX_LAYERS), STATUS_SUCCESS;
-    external.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
-    external.pNext = NULL;
-    image.flags = 0;
-    image.format = VK_FORMAT_R8G8B8A8_UNORM;
-    image.arrayLayers = 1;
-    image.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-    for (layer = 0; layer < s->layers; layer++) {
-        desc.width = args->width;
-        desc.height = args->height;
-        desc.layers = 1;
-        desc.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
-        desc.usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT |
-                     AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN;
-        if (AHardwareBuffer_allocate(&desc, &s->buffer[layer]))
-            return fail(args->message, "AHardwareBuffer_allocate failed"), STATUS_SUCCESS;
-
-        buffer_props.pNext = &format_props;
-        if ((result = pvkGetAndroidHardwareBufferPropertiesANDROID(g.device, s->buffer[layer], &buffer_props)))
-            return fail(args->message, "AHardwareBuffer properties: %d", result), STATUS_SUCCESS;
-
-        if ((result = pvkCreateImage(g.device, &image, NULL, &s->dst[layer])))
-            return fail(args->message, "buffer vkCreateImage: %d", result), STATUS_SUCCESS;
-
-        dedicated.image = s->dst[layer];
-        import_buffer.pNext = &dedicated;
-        import_buffer.buffer = s->buffer[layer];
-        allocation.pNext = &import_buffer;
-        allocation.allocationSize = buffer_props.allocationSize;
-        allocation.memoryTypeIndex = pick_memory_type(buffer_props.memoryTypeBits, 0);
-        if ((result = pvkAllocateMemory(g.device, &allocation, NULL, &s->dst_memory[layer])))
-            return fail(args->message, "AHardwareBuffer import: %d", result), STATUS_SUCCESS;
-        pvkBindImageMemory(g.device, s->dst[layer], s->dst_memory[layer], 0);
+    for (layer = 0; g.async_copy && layer < s->layers; layer++) {
+        VkExportSemaphoreCreateInfo export_info = { VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO };
+        VkSemaphoreCreateInfo semaphore_info = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+        export_info.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+        semaphore_info.pNext = &export_info;
+        if (pvkCreateSemaphore(g.device, &semaphore_info, NULL, &s->done[layer])) g.async_copy = false;
     }
+    snprintf(message, 256, "GPU %ux%u x%u, format %d", s->width, s->height, s->layers, s->format);
+    return 0;
+}
 
-    {
-        VkCommandBufferAllocateInfo alloc = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
-        VkFenceCreateInfo fence_info = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
-        alloc.commandPool = g.pool;
-        alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        alloc.commandBufferCount = s->layers;
-        pvkAllocateCommandBuffers(g.device, &alloc, s->cmd);
-        fence_info.flags = VK_FENCE_CREATE_SIGNALED_BIT;
-        for (layer = 0; layer < s->layers; layer++) pvkCreateFence(g.device, &fence_info, NULL, &s->fence[layer]);
-        for (layer = 0; layer < s->layers; layer++) {
-            VkExportSemaphoreCreateInfo export_info = { VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO };
-            VkSemaphoreCreateInfo semaphore_info = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
-            export_info.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
-            semaphore_info.pNext = &export_info;
-            pvkCreateSemaphore(g.device, &semaphore_info, NULL, &s->done[layer]);
+static NTSTATUS bridge_import(void* data)
+{
+    struct wxr_bridge_import_args* args = data;
+    struct slot* s;
+    uint32_t index;
+    args->result = -1;
+    if (!g.initialized || !args->width || !args->height || args->layers > MAX_LAYERS ||
+        args->width > WXR_DIRECT_MAX_DIMENSION || args->height > WXR_DIRECT_MAX_DIMENSION)
+        return fail(args->message, "invalid image dimensions or bridge not ready"), STATUS_SUCCESS;
+    for (index = 0; index < MAX_SLOTS; index++) {
+        s = &g_slots[index];
+        if (s->retired && wait_slot(s, 0) == VK_SUCCESS) free_slot(s);
+        if (!s->layers) break;
+    }
+    if (index == MAX_SLOTS) return fail(args->message, "out of slots"), STATUS_SUCCESS;
+    if (!s->id) s->id = index;
+    s->width = args->width;
+    s->height = args->height;
+    s->layers = args->layers ? args->layers : 1;
+    s->format = args->vk_format ? (VkFormat)args->vk_format : VK_FORMAT_R8G8B8A8_UNORM;
+    if (args->nt_handle) {
+        if (import_gpu(s, args, args->message)) goto failed;
+    } else {
+        switch (s->format) {
+        case VK_FORMAT_R8G8B8A8_UNORM:
+        case VK_FORMAT_R8G8B8A8_SRGB:
+        case VK_FORMAT_B8G8R8A8_UNORM:
+        case VK_FORMAT_A2B10G10R10_UNORM_PACK32: s->row_bytes = s->width * 4; break;
+        case VK_FORMAT_R16G16B16A16_SFLOAT: s->row_bytes = s->width * 8; break;
+        case VK_FORMAT_R32G32B32A32_SFLOAT: s->row_bytes = s->width * 16; break;
+        default:
+            fail(args->message, "unsupported upload format %u", args->vk_format);
+            goto failed;
+        }
+        snprintf(args->message, 256, "CPU upload %ux%u x%u", s->width, s->height, s->layers);
+    }
+    for (uint32_t layer = 0; layer < s->layers; layer++) {
+        VkResult result = create_destination(s, &s->dst[layer]);
+        if (result) {
+            fail(args->message, "AHardwareBuffer layer %u: %d", layer, result);
+            goto failed;
         }
     }
-
-    args->id = g_slot_count++;
+    args->id = s->id;
     if (g.sock >= 0)
-        for (layer = 0; layer < s->layers; layer++)
-            if (app_send_buffer(args->id, layer)) break;
-    snprintf(args->message, 256, "fd %d (%lld bytes) imported, image needs %llu; buffer %ux%u x%u, format %d",
-             fd, (long long)fd_size, (unsigned long long)requirements.size, args->width, args->height,
-             s->layers, s->format);
+        for (uint32_t layer = 0; layer < s->layers; layer++)
+            if (app_send_buffer(s, layer)) break;
     args->result = 0;
+    return STATUS_SUCCESS;
+
+failed:
+    free_slot(s);
     return STATUS_SUCCESS;
 }
 
@@ -490,71 +698,32 @@ static void barrier(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkIm
                           0, 0, NULL, 0, NULL, 1, &b);
 }
 
-static NTSTATUS bridge_copy_readback(void* data)
+static VkResult copy_to_app(const uint32_t (*images)[2], uint32_t count, int* fds, uint32_t* fd_count);
+
+static NTSTATUS check_readback(void* data, bool clear)
 {
     struct wxr_bridge_readback_args* args = data;
-    struct slot* s;
-    VkCommandBufferAllocateInfo alloc = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
-    VkCommandBufferBeginInfo begin = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-    VkFenceCreateInfo fence_info = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
-    VkSubmitInfo submit = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
-    VkImageCopy region = { 0 };
-    VkCommandBuffer cmd;
-    VkFence fence;
+    struct slot* s = find_slot(args->id);
+    uint32_t image[1][2] = { { args->id, 0 } };
     VkResult result;
     AHardwareBuffer_Desc desc;
     uint8_t* pixels = NULL;
     uint32_t x, y, step_x, step_y;
 
     args->result = -1;
-    if (args->id >= g_slot_count) return fail(args->message, "bad slot %u", args->id), STATUS_SUCCESS;
-    s = &g_slots[args->id];
+    if (!s || !s->src) return fail(args->message, "bad GPU slot %u", args->id), STATUS_SUCCESS;
+    if ((result = copy_to_app(image, 1, NULL, NULL)) || (result = wait_slot(s, COPY_TIMEOUT_NS)))
+        return fail(args->message, "copy: %d", result), STATUS_SUCCESS;
 
-    alloc.commandPool = g.pool;
-    alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    alloc.commandBufferCount = 1;
-    pvkAllocateCommandBuffers(g.device, &alloc, &cmd);
-    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    pvkBeginCommandBuffer(cmd, &begin);
-
-    /* The game's device owns the source; acquire it from outside this device.
-     * Its layout is whatever DXVK left it in -- GENERAL is the safe read of it. */
-    barrier(cmd, s->src, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-            VK_QUEUE_FAMILY_EXTERNAL, g.family);
-    barrier(cmd, s->dst[0], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED);
-
-    region.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    region.srcSubresource.layerCount = 1;
-    region.dstSubresource = region.srcSubresource;
-    region.extent.width = s->width;
-    region.extent.height = s->height;
-    region.extent.depth = 1;
-    pvkCmdCopyImage(cmd, s->src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                    s->dst[0], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-
-    barrier(cmd, s->src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-            g.family, VK_QUEUE_FAMILY_EXTERNAL);
-    barrier(cmd, s->dst[0], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-            g.family, VK_QUEUE_FAMILY_FOREIGN_EXT);
-    pvkEndCommandBuffer(cmd);
-
-    pvkCreateFence(g.device, &fence_info, NULL, &fence);
-    submit.commandBufferCount = 1;
-    submit.pCommandBuffers = &cmd;
-    if ((result = pvkQueueSubmit(g.queue, 1, &submit, fence))) {
-        pvkDestroyFence(g.device, fence, NULL);
-        return fail(args->message, "vkQueueSubmit: %d", result), STATUS_SUCCESS;
-    }
-    result = pvkWaitForFences(g.device, 1, &fence, VK_TRUE, 2000000000ull);
-    pvkDestroyFence(g.device, fence, NULL);
-    pvkFreeCommandBuffers(g.device, g.pool, 1, &cmd);
-    if (result) return fail(args->message, "copy fence: %d", result), STATUS_SUCCESS;
-
-    /* A grid of samples: a uniform colour would pass even with the wrong tiling. */
-    AHardwareBuffer_describe(s->buffer[0], &desc);
-    if (AHardwareBuffer_lock(s->buffer[0], AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, NULL, (void**)&pixels) || !pixels)
+    /* The runtime checks a real render-target clear before first use.
+     * Diagnostics can also supply a spatial pattern to check the tiling. */
+    AHardwareBuffer_describe(s->dst[0].buffer, &desc);
+    if (AHardwareBuffer_lock(s->dst[0].buffer, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, NULL, (void**)&pixels))
         return fail(args->message, "AHardwareBuffer_lock failed"), STATUS_SUCCESS;
+    if (!pixels || desc.stride < s->width) {
+        AHardwareBuffer_unlock(s->dst[0].buffer, NULL);
+        return fail(args->message, "invalid readback layout"), STATUS_SUCCESS;
+    }
     step_x = s->width > 16 ? s->width / 16 : 1;
     step_y = s->height > 16 ? s->height / 16 : 1;
     args->checked = args->mismatches = 0;
@@ -563,14 +732,26 @@ static NTSTATUS bridge_copy_readback(void* data)
             uint32_t got;
             memcpy(&got, pixels + ((size_t)y * desc.stride + x) * 4, 4);
             args->checked++;
-            if (got != wxr_bridge_pattern(x, y) && !args->mismatches++) args->first_bad = got;
+            uint32_t expected = clear ? 0xff00ff00u : wxr_bridge_pattern(x, y);
+            if (got != expected && !args->mismatches++) args->first_bad = got;
         }
     }
-    AHardwareBuffer_unlock(s->buffer[0], NULL);
+    if (AHardwareBuffer_unlock(s->dst[0].buffer, NULL))
+        return fail(args->message, "readback unlock failed"), STATUS_SUCCESS;
 
     snprintf(args->message, 256, "copied %ux%u, stride %u", s->width, s->height, desc.stride);
     args->result = 0;
     return STATUS_SUCCESS;
+}
+
+static NTSTATUS bridge_copy_readback(void* data)
+{
+    return check_readback(data, false);
+}
+
+static NTSTATUS bridge_verify_clear(void* data)
+{
+    return check_readback(data, true);
 }
 
 /* ------------------------------------------------------------ submit */
@@ -578,62 +759,45 @@ static NTSTATUS bridge_copy_readback(void* data)
 /* Records one layer's copy into the slot's AHardwareBuffer. */
 static void record_copy(VkCommandBuffer cmd, struct slot* s, uint32_t layer)
 {
-    VkImageBlit region = { 0 };
+    VkImageSubresourceLayers src = { VK_IMAGE_ASPECT_COLOR_BIT, 0, layer, 1 };
+    VkImageSubresourceLayers dst = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
 
     barrier(cmd, s->src, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             VK_QUEUE_FAMILY_EXTERNAL, g.family);
-    barrier(cmd, s->dst[layer], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+    barrier(cmd, s->dst[layer].image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
             VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED);
 
-    /* A same-size blit rather than a copy, so a BGRA source lands as RGBA; the layer goes to its own buffer. */
-    region.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    region.srcSubresource.baseArrayLayer = layer;
-    region.srcSubresource.layerCount = 1;
-    region.dstSubresource = region.srcSubresource;
-    region.dstSubresource.baseArrayLayer = 0;
-    region.srcOffsets[1].x = region.dstOffsets[1].x = (int32_t)s->width;
-    region.srcOffsets[1].y = region.dstOffsets[1].y = (int32_t)s->height;
-    region.srcOffsets[1].z = region.dstOffsets[1].z = 1;
-    pvkCmdBlitImage(cmd, s->src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                    s->dst[layer], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, VK_FILTER_NEAREST);
+    if (s->format == VK_FORMAT_R8G8B8A8_SRGB) {
+        /* Keep the game's encoded bytes. A blit into UNORM would decode
+         * sRGB before the Android compositor sees the image. */
+        VkImageCopy region = { .srcSubresource = src, .dstSubresource = dst,
+                               .extent = { s->width, s->height, 1 } };
+        pvkCmdCopyImage(cmd, s->src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        s->dst[layer].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    } else {
+        VkImageBlit region = { .srcSubresource = src, .dstSubresource = dst };
+        region.srcOffsets[1].x = region.dstOffsets[1].x = (int32_t)s->width;
+        region.srcOffsets[1].y = region.dstOffsets[1].y = (int32_t)s->height;
+        region.srcOffsets[1].z = region.dstOffsets[1].z = 1;
+        pvkCmdBlitImage(cmd, s->src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        s->dst[layer].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, VK_FILTER_NEAREST);
+    }
 
     barrier(cmd, s->src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
             g.family, VK_QUEUE_FAMILY_EXTERNAL);
-    barrier(cmd, s->dst[layer], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+    barrier(cmd, s->dst[layer].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
             g.family, VK_QUEUE_FAMILY_FOREIGN_EXT);
-}
-
-/*
- * Per frame, after the caller's CPU wait: queue one layer's copy and return
- * without waiting. The slot's fence only blocks when the same swapchain image
- * comes round again before its last copy finished.
- */
-static VkResult queue_copy(struct slot* s, uint32_t layer)
-{
-    VkCommandBufferBeginInfo begin = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-    VkSubmitInfo submit = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
-    VkCommandBuffer cmd = s->cmd[layer];
-
-    pvkWaitForFences(g.device, 1, &s->fence[layer], VK_TRUE, 100000000ull);
-    pvkResetFences(g.device, 1, &s->fence[layer]);
-    pvkResetCommandBuffer(cmd, 0);
-    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    pvkBeginCommandBuffer(cmd, &begin);
-    record_copy(cmd, s, layer);
-    pvkEndCommandBuffer(cmd);
-
-    submit.commandBufferCount = 1;
-    submit.pCommandBuffers = &cmd;
-    return pvkQueueSubmit(g.queue, 1, &submit, s->fence[layer]);
 }
 
 static NTSTATUS bridge_submit(void* data)
 {
     struct wxr_bridge_submit_args* args = data;
+    struct slot* s = find_slot(args->id);
+    uint32_t image[1][2] = { { args->id, args->layer } };
 
     args->result = VK_ERROR_UNKNOWN;
-    if (args->id >= g_slot_count || args->layer >= g_slots[args->id].layers) return STATUS_SUCCESS;
-    args->result = queue_copy(&g_slots[args->id], args->layer);
+    if (!s || !s->src || args->layer >= s->layers) return STATUS_SUCCESS;
+    args->result = copy_to_app(image, 1, NULL, NULL);
     return STATUS_SUCCESS;
 }
 
@@ -641,6 +805,13 @@ static NTSTATUS bridge_submit(void* data)
 
 static void app_disconnect(void)
 {
+    /* Preserve cached, immutable textures for replay on reconnect. We no
+     * longer know when the old consumer will finish reading them, so the
+     * next write to an outstanding layer needs fresh storage. */
+    for (unsigned i = 0; i < MAX_SLOTS; i++) {
+        g_slots[i].orphaned |= g_slots[i].in_use;
+        g_slots[i].in_use = 0;
+    }
     if (g.sock >= 0) close(g.sock);
     g.sock = -1;
 }
@@ -671,15 +842,15 @@ static int app_send(const void* data, size_t size, const int* fds, int fd_count)
     return 0;
 }
 
-static int app_send_buffer(uint32_t id, uint32_t layer)
+static int app_send_buffer(struct slot* s, uint32_t layer)
 {
-    struct wxr_direct_buffer msg = { { WXR_DIRECT_BUFFER, sizeof(msg) } };
-    msg.slot = id;
+    struct wxr_direct_buffer msg = { { s->src ? WXR_DIRECT_BUFFER : WXR_DIRECT_UPLOAD_BUFFER, sizeof(msg) } };
+    msg.slot = s->id;
     msg.layer = layer;
-    msg.width = g_slots[id].width;
-    msg.height = g_slots[id].height;
+    msg.width = s->width;
+    msg.height = s->height;
     if (app_send(&msg, sizeof(msg), NULL, 0)) return -1;
-    if (AHardwareBuffer_sendHandleToUnixSocket(g_slots[id].buffer[layer], g.sock)) {
+    if (AHardwareBuffer_sendHandleToUnixSocket(s->dst[layer].buffer, g.sock)) {
         app_disconnect();
         return -1;
     }
@@ -687,7 +858,8 @@ static int app_send_buffer(uint32_t id, uint32_t layer)
 }
 
 /* The app may start listening after the game does, so this is retried from PRESENT.
- * On connecting, every buffer imported so far is sent first. */
+ * Replay cached uploads. Orphaned GPU targets must be replaced before their next
+ * copy, so only send the new handles from begin_write. */
 static void app_connect(void)
 {
     struct wxr_direct_hello hello = { { WXR_DIRECT_HELLO, sizeof(hello) } };
@@ -697,6 +869,8 @@ static void app_connect(void)
 
     g.sock = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     if (g.sock < 0) return;
+    struct timeval timeout = { 0, 50000 };
+    setsockopt(g.sock, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
     addr.sun_family = AF_UNIX;
     memcpy(addr.sun_path + 1, WXR_DIRECT_SOCKET, strlen(WXR_DIRECT_SOCKET));  /* sun_path[0] = 0: abstract */
     length = offsetof(struct sockaddr_un, sun_path) + 1 + strlen(WXR_DIRECT_SOCKET);
@@ -707,80 +881,216 @@ static void app_connect(void)
     hello.version = WXR_DIRECT_VERSION;
     hello.pid = getpid();
     if (app_send(&hello, sizeof(hello), NULL, 0)) return;
-    for (id = 0; id < g_slot_count; id++)
-        for (layer = 0; layer < g_slots[id].layers; layer++)
-            if (app_send_buffer(id, layer)) return;
+    for (id = 0; id < MAX_SLOTS; id++) {
+        struct slot* s = &g_slots[id];
+        if (s->retired) continue;
+        for (layer = 0; layer < s->layers; layer++) {
+            if (s->src && (s->orphaned & (1u << layer))) continue;
+            if (app_send_buffer(s, layer)) return;
+        }
+    }
+}
+
+/* ------------------------------------------------------------- upload */
+
+static VkResult begin_write(struct slot* s, uint32_t layer)
+{
+    uint32_t bit = 1u << layer;
+    if (s->in_use & bit) {
+        struct wxr_direct_access request = { { WXR_DIRECT_ACQUIRE, sizeof(request) }, s->id, layer };
+        struct pollfd p = { g.sock, POLLIN, 0 };
+        uint8_t ready;
+        if (app_send(&request, sizeof(request), NULL, 0) || poll(&p, 1, 50) != 1 ||
+            recv(g.sock, &ready, sizeof(ready), MSG_DONTWAIT) != 1 || !ready)
+            app_disconnect();
+        s->in_use &= ~bit;
+    }
+    if (s->orphaned & bit) {
+        struct destination fresh = { 0 };
+        VkResult result;
+        if (s->src && (result = wait_slot(s, COPY_TIMEOUT_NS))) return result;
+        if ((result = create_destination(s, &fresh))) {
+            free_destination(&fresh);
+            return result;
+        }
+        free_destination(&s->dst[layer]);
+        s->dst[layer] = fresh;
+        s->orphaned &= ~bit;
+        if (g.sock >= 0) app_send_buffer(s, layer);
+    }
+    return VK_SUCCESS;
+}
+
+static uint8_t unorm8(float value)
+{
+    if (!(value > 0.0f)) return 0;  /* include quiet and signaling NaNs */
+    value = value < 1.0f ? value : 1.0f;
+    /* Match the GPU's round-to-nearest-even at exact half steps. */
+    return (uint8_t)__builtin_roundevenf(value * 255.0f);
+}
+
+/* The mapped staging texture and host buffer cannot alias. Byte accesses
+ * and fixed-size memcpy allow unaligned pitches and NEON vectorization. */
+static void upload_row(uint8_t* restrict dst, const uint8_t* restrict src, uint32_t width, VkFormat format)
+{
+    switch (format) {
+    case VK_FORMAT_R8G8B8A8_UNORM:
+    case VK_FORMAT_R8G8B8A8_SRGB:
+        memcpy(dst, src, width * 4);
+        break;
+    case VK_FORMAT_B8G8R8A8_UNORM:
+        for (uint32_t x = 0; x < width; x++, src += 4, dst += 4) {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = src[3];
+        }
+        break;
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+        for (uint32_t x = 0; x < width; x++, src += 4, dst += 4) {
+            uint32_t p;
+            memcpy(&p, src, sizeof(p));
+            dst[0] = ((p & 1023) * 255 + 511) / 1023;
+            dst[1] = (((p >> 10) & 1023) * 255 + 511) / 1023;
+            dst[2] = (((p >> 20) & 1023) * 255 + 511) / 1023;
+            dst[3] = (p >> 30) * 85;
+        }
+        break;
+    case VK_FORMAT_R16G16B16A16_SFLOAT:
+        for (uint32_t i = 0; i < width * 4; i++) {
+            _Float16 c;
+            memcpy(&c, src + i * sizeof(c), sizeof(c));
+            dst[i] = unorm8((float)c);
+        }
+        break;
+    case VK_FORMAT_R32G32B32A32_SFLOAT:
+        for (uint32_t i = 0; i < width * 4; i++) {
+            float c;
+            memcpy(&c, src + i * sizeof(c), sizeof(c));
+            dst[i] = unorm8(c);
+        }
+        break;
+    default:
+        break;  /* unsupported formats are rejected at import */
+    }
+}
+
+static NTSTATUS upload(struct wxr_bridge_upload_args* args, uint64_t last_address)
+{
+    struct slot* s = find_slot(args->id);
+    uint32_t layer = args->layer;
+    AHardwareBuffer_Desc desc;
+    uint8_t* pixels;
+
+    args->result = -1;
+    if (!s || s->src || layer >= s->layers || !args->pixels || args->pixels > last_address ||
+        args->pitch < s->row_bytes ||
+        (uint64_t)(s->height - 1) * args->pitch + s->row_bytes - 1 > last_address - args->pixels)
+        return STATUS_SUCCESS;
+
+    s->uploaded &= ~(1u << layer);
+    if (begin_write(s, layer)) return STATUS_SUCCESS;
+    AHardwareBuffer_describe(s->dst[layer].buffer, &desc);
+    if (desc.width != s->width || desc.height != s->height || desc.stride < s->width ||
+        AHardwareBuffer_lock(s->dst[layer].buffer, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, (void**)&pixels))
+        return STATUS_SUCCESS;
+    if (!pixels) {
+        AHardwareBuffer_unlock(s->dst[layer].buffer, NULL);
+        return STATUS_SUCCESS;
+    }
+
+    for (uint32_t y = 0; y < s->height; y++) {
+        const uint8_t* src = (const uint8_t*)(uintptr_t)args->pixels + (size_t)y * args->pitch;
+        uint8_t* dst = pixels + (size_t)y * desc.stride * 4;
+        upload_row(dst, src, s->width, s->format);
+    }
+    /* Passing NULL waits for the CPU writes instead of returning a fence. */
+    if (AHardwareBuffer_unlock(s->dst[layer].buffer, NULL)) return STATUS_SUCCESS;
+    s->uploaded |= 1u << layer;
+    args->result = 0;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS bridge_upload(void* data)
+{
+    return upload(data, UINTPTR_MAX);
+}
+
+static NTSTATUS bridge_upload_wow64(void* data)
+{
+    return upload(data, UINT32_MAX);
 }
 
 /* ------------------------------------------------------------ present */
 
-/* PRESENT's command buffers, one per frame for all of its copies. A ring, so a
- * fence only blocks when the copies from PRESENT_RING frames ago are still running. */
-#define PRESENT_RING 4
-static struct {
-    VkCommandBuffer cmd;
-    VkFence fence;
-} g_present[PRESENT_RING];
-static uint32_t g_present_next;
-
-/*
- * Queues the copies of count images in one submit, each signalling its
- * semaphore, and exports those as sync fds. All or nothing: on failure no fd
- * is left open.
- */
-static VkResult copy_to_app(const uint32_t (*images)[2], uint32_t count, int* fds)
+/* Queue a frame's GPU copies together. Only export sync fds for a PRESENT
+ * on drivers with sync-file support. SUBMIT and COPY_READBACK use the same
+ * command buffers and wait on their batch fence separately. */
+static VkResult copy_to_app(const uint32_t (*images)[2], uint32_t count, int* fds, uint32_t* fd_count)
 {
+    static uint32_t next;
+    struct copy_batch* batch = &g_present[next % PRESENT_RING];
     VkCommandBufferBeginInfo begin = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     VkSubmitInfo submit = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     VkSemaphoreGetFdInfoKHR get_fd = { VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR };
     VkSemaphore signals[WXR_DIRECT_MAX_FDS];
-    uint32_t first[WXR_DIRECT_MAX_FDS];  /* the earlier entry naming the same image, or itself */
+    uint32_t first[WXR_DIRECT_MAX_FDS];
     uint32_t i, j, signal_count = 0;
-    VkCommandBuffer cmd;
-    VkFence fence;
+    uint64_t slots = 0;
     VkResult result;
 
-    if (!g_present[0].cmd) {
+    /* Returning the consumer's fence for an old layer is independent of
+     * the source image fence checked by the guest at xrWaitSwapchainImage. */
+    for (i = 0; i < count; i++) {
+        struct slot* s = find_slot(images[i][0]);
+        if ((result = begin_write(s, images[i][1]))) return result;
+        if (fds && g.sock < 0) return VK_SUCCESS;
+    }
+
+    if (!batch->cmd) {
         VkCommandBufferAllocateInfo alloc = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
-        VkFenceCreateInfo fence_info = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
         alloc.commandPool = g.pool;
         alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
         alloc.commandBufferCount = 1;
-        fence_info.flags = VK_FENCE_CREATE_SIGNALED_BIT;
-        for (i = 0; i < PRESENT_RING; i++) {
-            if ((result = pvkAllocateCommandBuffers(g.device, &alloc, &g_present[i].cmd)) ||
-                (result = pvkCreateFence(g.device, &fence_info, NULL, &g_present[i].fence))) {
-                g_present[0].cmd = VK_NULL_HANDLE;
-                return result;
-            }
-        }
+        if ((result = pvkAllocateCommandBuffers(g.device, &alloc, &batch->cmd))) return result;
     }
-    cmd = g_present[g_present_next % PRESENT_RING].cmd;
-    fence = g_present[g_present_next++ % PRESENT_RING].fence;
-
-    pvkWaitForFences(g.device, 1, &fence, VK_TRUE, 100000000ull);
-    pvkResetFences(g.device, 1, &fence);
-    pvkResetCommandBuffer(cmd, 0);
+    if (!batch->fence) {
+        VkFenceCreateInfo info = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+        if ((result = pvkCreateFence(g.device, &info, NULL, &batch->fence))) return result;
+    }
+    if (batch->slots && (result = pvkWaitForFences(g.device, 1, &batch->fence, VK_TRUE, COPY_TIMEOUT_NS)))
+        return result;
+    batch->slots = 0;
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    pvkBeginCommandBuffer(cmd, &begin);
+    if ((result = pvkResetCommandBuffer(batch->cmd, 0)) ||
+        (result = pvkBeginCommandBuffer(batch->cmd, &begin))) return result;
     for (i = 0; i < count; i++) {
-        struct slot* s = &g_slots[images[i][0]];
+        struct slot* s = find_slot(images[i][0]);
         for (j = 0; j < i; j++)
             if (images[j][0] == images[i][0] && images[j][1] == images[i][1]) break;
         first[i] = j;
         if (j < i) continue;  /* a semaphore can only be signalled once per submit */
-        record_copy(cmd, s, images[i][1]);
-        signals[signal_count++] = s->done[images[i][1]];
+        record_copy(batch->cmd, s, images[i][1]);
+        slots |= 1ull << (s->id % MAX_SLOTS);
+        if (fds && g.async_copy) signals[signal_count++] = s->done[images[i][1]];
     }
-    pvkEndCommandBuffer(cmd);
+    if ((result = pvkEndCommandBuffer(batch->cmd))) return result;
 
     submit.commandBufferCount = 1;
-    submit.pCommandBuffers = &cmd;
+    submit.pCommandBuffers = &batch->cmd;
     submit.signalSemaphoreCount = signal_count;
     submit.pSignalSemaphores = signals;
-    if ((result = pvkQueueSubmit(g.queue, 1, &submit, fence))) return result;
+    if ((result = pvkResetFences(g.device, 1, &batch->fence)) ||
+        (result = pvkQueueSubmit(g.queue, 1, &submit, batch->fence))) return result;
+    batch->slots = slots;
+    next++;
+    if (!fds) return VK_SUCCESS;
+    if (!signal_count) return pvkWaitForFences(g.device, 1, &batch->fence, VK_TRUE, COPY_TIMEOUT_NS);
 
-    /* Every semaphore is exported even after a failure: that is what unsignals it for the next frame. */
+    /* Export every signal even if one failed. A successful -1 fd is a
+     * signalled sync file. In either case send the entire frame as ready,
+     * only after the batch fence signals. Failed exports cannot be reused. */
+    bool ready = false;
     get_fd.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
     for (i = 0; i < count; i++) {
         VkResult exported = VK_SUCCESS;
@@ -788,50 +1098,63 @@ static VkResult copy_to_app(const uint32_t (*images)[2], uint32_t count, int* fd
         if (first[i] < i) {
             if (fds[first[i]] >= 0) fds[i] = dup(fds[first[i]]);
         } else {
-            get_fd.semaphore = g_slots[images[i][0]].done[images[i][1]];
+            get_fd.semaphore = find_slot(images[i][0])->done[images[i][1]];
             exported = pvkGetSemaphoreFdKHR(g.device, &get_fd, &fds[i]);
         }
-        if (exported || fds[i] < 0) {
+        if (exported) {
+            g.async_copy = false;
             fds[i] = -1;
-            if (!result) result = exported ? exported : VK_ERROR_UNKNOWN;
         }
+        if (fds[i] < 0) ready = true;
     }
-    if (result)
+    if (ready) {
         for (i = 0; i < count; i++)
             if (fds[i] >= 0) close(fds[i]);
-    return result;
+        return pvkWaitForFences(g.device, 1, &batch->fence, VK_TRUE, COPY_TIMEOUT_NS);
+    }
+    *fd_count = count;
+    return VK_SUCCESS;
 }
 
-/*
- * Per frame, after the caller's CPU wait: queue every view's and quad's copy
- * in one submit, each signalling a semaphore exported as a sync fd, and send
- * the frame to the app without waiting for any of it. The app waits on the
- * sync fds itself.
- */
 static NTSTATUS bridge_present(void* data)
 {
     struct wxr_bridge_present_args* args = data;
     struct wxr_direct_frame msg = { { WXR_DIRECT_FRAME, sizeof(msg) } };
     int fds[WXR_DIRECT_MAX_FDS];
     uint32_t images[WXR_DIRECT_MAX_FDS][2];  /* slot, layer */
-    static uint32_t since_attempt;
-    uint32_t v, q, fd_count = 0;
+    uint32_t v, q, gpu_count = 0, fd_count = 0;
 
-    args->result = 0;
+    args->result = VK_ERROR_UNKNOWN;
     args->sent = 0;
-    if (args->view_count > WXR_BRIDGE_MAX_VIEWS) args->view_count = WXR_BRIDGE_MAX_VIEWS;
-    if (args->quad_count > WXR_BRIDGE_MAX_QUADS) args->quad_count = WXR_BRIDGE_MAX_QUADS;
-    if (g.sock < 0 && (since_attempt++ % 300) == 0) app_connect();
-    if (g.sock < 0) return STATUS_SUCCESS;  /* nobody to copy for */
+    if ((args->view_count && args->view_count != WXR_BRIDGE_MAX_VIEWS) ||
+        args->quad_count > WXR_BRIDGE_MAX_QUADS) return STATUS_SUCCESS;
+
+    /* Validate the entire frame before touching the relay queue. Only GPU
+     * entries consume FDs, in the same order as the receiver. */
+    for (uint32_t i = 0; i < args->view_count + args->quad_count; i++) {
+        uint32_t id = i < args->view_count ? args->views[i].id : args->quads[i - args->view_count].id;
+        uint32_t layer = i < args->view_count ? args->views[i].layer : args->quads[i - args->view_count].layer;
+        struct slot* s = find_slot(id);
+        if (!s || layer >= s->layers) return STATUS_SUCCESS;
+        if (s->src) {
+            images[gpu_count][0] = id;
+            images[gpu_count++][1] = layer;
+        } else if (!(s->uploaded & (1u << layer))) {
+            return STATUS_SUCCESS;
+        }
+    }
+    args->result = 0;
+    if (!args->view_count && !args->quad_count) return STATUS_SUCCESS;
+    if (g.sock < 0) app_connect();
+    if (g.sock < 0) return STATUS_SUCCESS;
+    if (gpu_count && (args->result = copy_to_app(images, gpu_count, fds, &fd_count))) return STATUS_SUCCESS;
+    if (g.sock < 0) return STATUS_SUCCESS;
+    if (!fd_count) msg.header.type = WXR_DIRECT_READY_FRAME;
 
     for (v = 0; v < args->view_count; v++) {
         const struct wxr_bridge_present_view* view = &args->views[v];
-        if (view->id >= g_slot_count || view->layer >= g_slots[view->id].layers) {
-            args->result = VK_ERROR_UNKNOWN;
-            continue;
-        }
-        images[fd_count][0] = view->id;
-        images[fd_count++][1] = view->layer;
+        struct slot* s = find_slot(view->id);
+        s->in_use |= 1u << view->layer;
         msg.views[msg.view_count].slot = view->id;
         msg.views[msg.view_count].layer = view->layer;
         memcpy(msg.views[msg.view_count].rect, view->rect, sizeof(view->rect));
@@ -840,18 +1163,12 @@ static NTSTATUS bridge_present(void* data)
         memcpy(msg.views[msg.view_count].fov, view->fov, sizeof(view->fov));
         msg.view_count++;
     }
-    if (msg.view_count != args->view_count)  /* all eyes or none */
-        fd_count = msg.view_count = 0;
 
     for (q = 0; q < args->quad_count; q++) {
         const struct wxr_bridge_present_quad* quad = &args->quads[q];
         struct wxr_direct_quad* out = &msg.quads[msg.quad_count];
-        if (quad->id >= g_slot_count || quad->layer >= g_slots[quad->id].layers) {
-            args->result = VK_ERROR_UNKNOWN;
-            continue;
-        }
-        images[fd_count][0] = quad->id;
-        images[fd_count++][1] = quad->layer;
+        struct slot* s = find_slot(quad->id);
+        s->in_use |= 1u << quad->layer;
         out->space = quad->space;
         out->slot = quad->id;
         out->layer = quad->layer;
@@ -864,17 +1181,10 @@ static NTSTATUS bridge_present(void* data)
         msg.quad_count++;
     }
 
-    if (fd_count) {
-        VkResult result = copy_to_app(images, fd_count, fds);
-        if (result) {
-            args->result = result;
-            return STATUS_SUCCESS;
-        }
-        msg.frame = args->frame;
-        msg.display_time = args->display_time;
-        msg.space = args->space;
-        args->sent = !app_send(&msg, sizeof(msg), fds, fd_count);
-    }
+    msg.frame = args->frame;
+    msg.display_time = args->display_time;
+    msg.space = args->space;
+    args->sent = !app_send(&msg, sizeof(msg), fds, fd_count);
     for (v = 0; v < fd_count; v++) close(fds[v]);  /* the app has its own copies now */
     return STATUS_SUCCESS;
 }
@@ -893,23 +1203,23 @@ static NTSTATUS bridge_dump(void* data)
     int file;
 
     args->result = -1;
-    if (args->id >= g_slot_count) return fail(args->message, "bad slot %u", args->id), STATUS_SUCCESS;
-    s = &g_slots[args->id];
+    s = find_slot(args->id);
+    if (!s || !s->src) return fail(args->message, "bad GPU slot %u", args->id), STATUS_SUCCESS;
     if (args->layer >= s->layers) return fail(args->message, "bad layer %u", args->layer), STATUS_SUCCESS;
-    pvkWaitForFences(g.device, 1, &s->fence[args->layer], VK_TRUE, 1000000000ull);
+    if (wait_slot(s, COPY_TIMEOUT_NS)) return fail(args->message, "copy fence failed"), STATUS_SUCCESS;
 
-    AHardwareBuffer_describe(s->buffer[args->layer], &desc);
-    if (AHardwareBuffer_lock(s->buffer[args->layer], AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, NULL, (void**)&pixels) || !pixels)
+    AHardwareBuffer_describe(s->dst[args->layer].buffer, &desc);
+    if (AHardwareBuffer_lock(s->dst[args->layer].buffer, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, NULL, (void**)&pixels) || !pixels)
         return fail(args->message, "AHardwareBuffer_lock failed"), STATUS_SUCCESS;
     file = open(args->path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (file < 0) {
-        AHardwareBuffer_unlock(s->buffer[args->layer], NULL);
+        AHardwareBuffer_unlock(s->dst[args->layer].buffer, NULL);
         return fail(args->message, "open %s failed", args->path), STATUS_SUCCESS;
     }
     for (y = 0; y < desc.height; y++)
         if (write(file, pixels + (size_t)y * desc.stride * 4, (size_t)desc.width * 4) < 0) break;
     close(file);
-    AHardwareBuffer_unlock(s->buffer[args->layer], NULL);
+    AHardwareBuffer_unlock(s->dst[args->layer].buffer, NULL);
 
     args->width = desc.width;
     args->height = desc.height;
@@ -925,9 +1235,13 @@ const unixlib_entry_t __wine_unix_call_funcs[] = {
     bridge_submit,
     bridge_dump,
     bridge_present,
+    bridge_upload,
+    bridge_release,
+    bridge_wait,
+    bridge_verify_clear,
 };
 
-/* 32-bit games reach the same calls through WoW64; the args structs are fixed-size, so no thunks. */
+/* The WoW64 entry additionally bounds UPLOAD to the guest address space. */
 const unixlib_entry_t __wine_unix_call_wow64_funcs[] = {
     bridge_init,
     bridge_import,
@@ -935,4 +1249,8 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] = {
     bridge_submit,
     bridge_dump,
     bridge_present,
+    bridge_upload_wow64,
+    bridge_release,
+    bridge_wait,
+    bridge_verify_clear,
 };

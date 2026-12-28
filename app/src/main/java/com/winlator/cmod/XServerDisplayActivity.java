@@ -489,6 +489,8 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
                     configureGraphics();
                     changeWineAudioDriver();
                     setupXEnvironment();
+                } catch (InterruptedException cancelled) {
+                    Thread.currentThread().interrupt();
                 } catch (PackageManager.NameNotFoundException | RuntimeException | LinkageError error) {
                     Log.e(TAG, "Headset startup failed", error);
                     runOnUiThread(this::exitApp);
@@ -1206,7 +1208,7 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
         }
     }
 
-    private void setupXEnvironment() throws PackageManager.NameNotFoundException {
+    private void setupXEnvironment() throws PackageManager.NameNotFoundException, InterruptedException {
 
         // Set environment variables
         envVars.put("LC_ALL", lc_all);
@@ -1319,7 +1321,9 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
         }
 
         String command = "wine explorer /desktop=shell," + xServer.screenInfo + " " + getWineStartCommand();
-        environment.addComponent(new BionicProgramLauncherComponent(container, wineInfo, shortcut, command, envVars));
+        BionicProgramLauncherComponent launcher =
+                new BionicProgramLauncherComponent(container, wineInfo, shortcut, command, envVars);
+        environment.addComponent(launcher);
 
         // Generate fexcore per app settings
         FEXCoreManager.createAppConfigFiles(this);
@@ -1329,8 +1333,22 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
 
         // Start the WinHandler
         winHandler.start();
-
         dxwrapperConfig = null;
+
+        // Wine can hand off to another process. Only a failed launcher with
+        // no Windows handshake or surviving Wine processes ends startup.
+        int status = launcher.waitForExit();
+        if (status != 0 && !winHandler.hasReceivedInit() && ProcessHelper.listRunningWineProcesses().isEmpty()) {
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed() || winHandler.hasReceivedInit()) return;
+                Log.e(TAG, "Wine exited before Windows startup (exit code " + status + ")");
+                reportStartupFailure(EmbeddedRuntime.WINE_EXIT, status);
+            });
+        }
+    }
+
+    protected void reportStartupFailure(String key, int result) {
+        runOnUiThread(this::exitApp);
     }
 
     private static final int MAX_LOG_LINES = 1000;
@@ -1697,8 +1715,13 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
     }
 
     private void configureGraphics() {
-        DXVKConfigDialog.setEnvVars(this, dxwrapperConfig, envVars, getRefreshRate());
-        VKD3DConfigDialog.setEnvVars(this, dxwrapperConfig, envVars, getRefreshRate());
+        // The embedded runtime paces frames against the headset's predicted
+        // display times. The container's preferred Hz may not be a panel mode.
+        boolean xrPaced = this instanceof XrActivity && PcvrRuntime.isEnabled(shortcut)
+                && getIntent().hasExtra(EmbeddedRuntime.SESSION);
+        int automaticLimit = xrPaced ? 0 : getRefreshRate();
+        DXVKConfigDialog.setEnvVars(this, dxwrapperConfig, envVars, automaticLimit);
+        VKD3DConfigDialog.setEnvVars(this, dxwrapperConfig, envVars, automaticLimit);
 
         boolean useDRI3 = preferences.getBoolean("use_dri3", true);
         if (!useDRI3) {

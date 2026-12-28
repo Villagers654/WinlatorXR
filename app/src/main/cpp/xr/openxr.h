@@ -20,6 +20,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <time.h>
 
 //#define _DEBUG
 
@@ -37,6 +38,7 @@
 #include <jni.h>
 #define XR_USE_PLATFORM_ANDROID 1
 #define XR_USE_GRAPHICS_API_OPENGL_ES 1
+#define XR_USE_TIMESPEC 1
 #else
 #include <cstdio>
 #define ALOGE(...) printf(__VA_ARGS__)

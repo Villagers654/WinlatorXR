@@ -30,7 +30,6 @@ enum XrConfigFloat
     CONFIG_CANVAS_SIZE,
     CONFIG_MENU_PITCH,
     CONFIG_MENU_YAW,
-    CONFIG_RECENTER_YAW,
     CONFIG_VIEWPORT_FOVX,
     CONFIG_VIEWPORT_FOVY,
     CONFIG_VIEWPORT_FOV_SCALE,
@@ -76,7 +75,8 @@ struct XrRenderer {
     bool SessionActive;
     bool SessionFocused;
     bool Initialized;
-    bool StageSupported;
+    XrExtent2Df StageBounds;
+    XrViewStateFlags ViewStateFlags;
     // The runtime has told the app to quit (session EXITING or instance loss pending)
     bool ExitRequested;
     float ConfigFloat[CONFIG_FLOAT_MAX];
@@ -107,8 +107,14 @@ struct XrRenderer {
     bool PassthroughRunning;
     bool PassthroughFailed;
 
-    XrView* Projections;
+    XrView Projections[XrMaxNumEyes];
     XrPosef InvertedViewPose[2][XrMaxFrameSync + 1];
+    bool PreviewEyes;
+    int PreviewSync[XrMaxNumEyes];
+    struct {
+        bool Valid;
+        XrFovf Eye[XrMaxNumEyes];
+    } LastPreviewFov, PreviewFov[XrMaxFrameSync];
     XrVector3f HmdOrientation;
     XrPosef HmdStage;
 };
@@ -117,14 +123,18 @@ void XrRendererInit(struct XrEngine* engine, struct XrRenderer* renderer);
 void XrRendererDestroy(struct XrEngine* engine, struct XrRenderer* renderer);
 
 bool XrRendererInitFrame(struct XrEngine* engine, struct XrRenderer* renderer);
-void XrRendererLockFrame(struct XrEngine* engine, struct XrRenderer* renderer);
 void XrRendererBeginFrame(struct XrRenderer* renderer, int fbo_index);
 void XrRendererEndFrame(struct XrRenderer* renderer);
-void XrRendererFinishFrame(struct XrEngine* engine, struct XrRenderer* renderer);
+// Content accepted by xrEndFrame. Keep in sync with EmbeddedRuntime.
+enum XrFrameContent {
+    XR_FRAME_DIRECT_STEREO = 1,
+    XR_FRAME_DIRECT_PANEL = 2,
+    XR_FRAME_STEREO_PREVIEW = 4
+};
+int XrRendererFinishFrame(struct XrEngine* engine, struct XrRenderer* renderer, bool overlay_only);
 bool XrRendererBeginOverlay(struct XrEngine* engine, struct XrRenderer* renderer);
 
 void XrRendererBindFramebuffer(struct XrRenderer* renderer);
-void XrRendererRecenter(struct XrEngine* engine, struct XrRenderer* renderer);
 
 bool XrRendererSetEnvironment(struct XrEngine* engine, struct XrRenderer* renderer,
                               const void* rgba, int width, int height);

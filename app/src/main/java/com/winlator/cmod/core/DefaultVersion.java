@@ -6,6 +6,8 @@ public abstract class DefaultVersion {
     public static final String BOX86 = "0.4.2";
     public static final String BOX64 = "0.4.2";
     public static final String FEXCORE = "2609";
+    private static final String DXVK_ARM64EC = "2.6.2-binsem-gplasync-arm64ec";
+    private static final String SAREK_ARM64EC = "sarek-dyasync-arm64ec-1.12.0";
     public static final String WRAPPER = switch(XrDevice.getDevice()) {
         case PICO_4_ULTRA, QUEST_2, PICO_NEO_3_LINK, PICO_4 -> "adrenotools-Turnip_v26.3.0_r9";
         case QUEST_3 -> "Turnip_Adreno_Driver_T26_(@Mr_Purple_666)";
@@ -19,7 +21,7 @@ public abstract class DefaultVersion {
      */
     public static String dxvk(boolean arm64ec) {
         if (arm64ec) return switch(XrDevice.getDevice()) {
-            case PICO_NEO_3_LINK, PICO_4 -> "sarek-dyasync-arm64ec-1.12.0";
+            case PICO_NEO_3_LINK, PICO_4 -> SAREK_ARM64EC;
             default -> "1.10.1";
         };
 
@@ -57,17 +59,18 @@ public abstract class DefaultVersion {
     };
 
     public static final String PROTON11_DXVK = switch(XrDevice.getDevice()) {
-        case PICO_4_ULTRA, QUEST_3 -> "2.6.2-binsem-gplasync-arm64ec";
-        default -> "sarek-dyasync-arm64ec-1.12.0";
+        case PICO_4_ULTRA, QUEST_3 -> DXVK_ARM64EC;
+        default -> SAREK_ARM64EC;
     };
 
-    public static final String PROTON11_VKD3D = switch(XrDevice.getDevice()) {
-        default -> VKD3D;
-    };
+    public static String proton11Dxvk(String choice) {
+        if ("dxvk".equals(choice)) return DXVK_ARM64EC;
+        if ("sarek".equals(choice)) return SAREK_ARM64EC;
+        return PROTON11_DXVK;
+    }
 
-    public static final String PROTON11_FEXCORE = switch(XrDevice.getDevice()) {
-        default -> FEXCORE;
-    };
+    public static final String PROTON11_VKD3D = VKD3D;
+    public static final String PROTON11_FEXCORE = FEXCORE;
 
     public static final String PROTON11_ENV_VARS = switch(XrDevice.getDevice()) {
         case PICO_4_ULTRA -> "ZINK_DESCRIPTORS=lazy ZINK_DEBUG=compact MESA_SHADER_CACHE_DISABLE=false MESA_SHADER_CACHE_MAX_SIZE=1024MB mesa_glthread=true WINEESYNC=1 MESA_VK_WSI_PRESENT_MODE=mailbox DXVK_DISABLE_TIMELINE_SEMAPHORES=1 FEX_DISKCACHE=1 WINE_FAST_YIELD=1 TU_DEBUG=noconform DXVK_HUD=0 MANGOHUD=0 MANGOHUD_CONFIG=horizontal,ram,procmem,gpu_temp,frame_timing,engine_version,gpu_stats=0";

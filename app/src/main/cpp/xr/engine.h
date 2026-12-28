@@ -62,6 +62,7 @@ enum XrPlatformFlag
   PLATFORM_EXTENSION_VISIBILITY_MASK,
   PLATFORM_EXTENSION_PICO_CONTROLLERS,
   PLATFORM_EXTENSION_PICO_ULTRA,
+  PLATFORM_EXTENSION_LOCAL_FLOOR,
   PLATFORM_MAX
 };
 
@@ -89,12 +90,14 @@ struct XrEngine {
     XrSystemId SystemId;
 
     XrSpace CurrentSpace;
-    XrSpace FakeSpace;
     XrSpace HeadSpace;
-    XrSpace StageSpace;
+    XrSpace FloorSpace;
+    XrReferenceSpaceType FloorType;
 
     XrTime PredictedDisplayTime;
     XrDuration PredictedDisplayPeriod;
+    XrBool32 ShouldRender;
+    PFN_xrConvertTimeToTimespecTimeKHR ConvertTimeToTimespec;
 
     int MainThreadId;
     int RenderThreadId;
@@ -107,4 +110,4 @@ XrResult XrEngineInit(struct XrEngine* engine, void* system, const char* name, i
 void XrEngineDestroy(struct XrEngine* engine);
 XrResult XrEngineEnter(struct XrEngine* engine);
 void XrEngineLeave(struct XrEngine* engine);
-void XrEngineWaitForFrame(struct XrEngine* engine);
+bool XrEngineWaitForFrame(struct XrEngine* engine);

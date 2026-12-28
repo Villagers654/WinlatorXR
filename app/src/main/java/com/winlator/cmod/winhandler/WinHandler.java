@@ -71,7 +71,7 @@ public class WinHandler {
     private final ArrayDeque<Runnable> actions = new ArrayDeque<>();
     private final List<Integer> gamepadClients = new CopyOnWriteArrayList<>();
 
-    private boolean initReceived = false;
+    private volatile boolean initReceived;
     /** When the guest last reported a cursor position back, which is proof it is taking our mouse input. */
     private volatile long lastCursorFeedback = 0;
     private boolean running = false;
@@ -162,6 +162,10 @@ public class WinHandler {
     }
 
     // ========================== Public control ===============================
+
+    public boolean hasReceivedInit() {
+        return initReceived;
+    }
 
     public void start() {
         // Create/Map shared memory files (P1 + P2..P4)

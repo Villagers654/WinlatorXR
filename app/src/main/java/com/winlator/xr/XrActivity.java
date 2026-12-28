@@ -439,13 +439,19 @@ public class XrActivity extends XServerDisplayActivity {
     // Called on the GL thread after native initialization has rolled back.
     public void startupFailed(int result) {
         xrShutDown = true;
+        reportStartupFailure(EmbeddedRuntime.XR_RESULT, result);
+    }
+
+    @Override
+    protected void reportStartupFailure(String key, int result) {
         if (host != null) {
             Bundle data = new Bundle();
-            data.putInt(EmbeddedRuntime.XR_RESULT, result);
+            data.putInt(key, result);
             host.send(EmbeddedRuntime.START_FAILED, data);
         }
-        runOnUiThread(this::exitApp);
+        super.reportStartupFailure(key, result);
     }
+
     public native void nativeShutdown();
     public native boolean nativeIsExitRequested();
     public native void bindFramebuffer();
@@ -453,13 +459,41 @@ public class XrActivity extends XServerDisplayActivity {
     public native int getHeight();
     public native boolean initFrame(boolean immersive, boolean sbs, boolean sbsStretch, boolean aer, float distance);
     public native void bindFBO(int index);
-    public native void endFrame();
+    private int submitted;
+    private native int submitFrame(boolean overlayOnly);
+
+    public void endFrame(boolean overlayOnly) {
+        // A buffer in the relay can still be dropped before xrEndFrame.
+        // Report each kind of accepted layer only once per activity.
+        int added = submitFrame(overlayOnly) & ~submitted;
+        if (added == 0) return;
+        int direct = EmbeddedRuntime.DIRECT_STEREO | EmbeddedRuntime.DIRECT_PANEL;
+        if ((added & direct) != 0 && (submitted & direct) == 0) onGameFrameReady();
+        submitted |= added;
+        if (host != null) {
+            Bundle data = new Bundle();
+            data.putInt(EmbeddedRuntime.FRAME_CONTENT, added);
+            host.send(EmbeddedRuntime.SUBMITTED, data);
+        }
+    }
+
     public native boolean beginOverlay();
 
     // Controllers
     public native float[] getAxes();
     public native boolean[] getButtons();
-    public native void vibrateController(int duration, int chan, float intensity);
+    // UI and XInput use milliseconds. Guest OpenXR pulses already have nanosecond durations.
+    public void vibrateController(int duration, int hand, float intensity) {
+        if (xrInput == null || hand < 0 || hand > 1) return;
+        xrInput.getHaptics().queue(1 << hand, TimeUnit.MILLISECONDS.toNanos(duration),
+                Math.min(1.0f, intensity), 150.0f, false);
+    }
+
+    public void vibrateGameControllers(int hands, long duration, float amplitude, float frequency) {
+        if (xrInput != null) xrInput.getHaptics().queue(hands, duration, amplitude, frequency, true);
+    }
+
+    public native void applyVibration(int hand, long duration, float amplitude, float frequency);
 
     // Settings
     public native void nativeSetFoV(float x, float y);
@@ -495,10 +529,8 @@ public class XrActivity extends XServerDisplayActivity {
     public native void sendManufacturer(String manufacturer);
 
     // XrAPI
-    public native void addLocateSpace(int a, int b);
-    public native void clearLocateSpaces();
-    public native float[] getPose(int a, int b);
-    public native float[] getPoseVelocity(int a, int b);
+    public native void setLocateSpaces(int[] pairs, boolean previewEyes);
+    public native void writeTrackingFrame(byte[] packet, int offset, boolean includeDisplay);
     public native float getDisplayRefreshRate();
     public native void increaseReferenceSpacesOffset(float x, float y, float z);
     public native void updateActionSpace(int space, int type, int grip, float x, float y, float z,

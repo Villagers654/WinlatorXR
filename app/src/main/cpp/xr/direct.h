@@ -23,11 +23,12 @@
  *
  * The bridge connects to an abstract SOCK_SEQPACKET socket this app listens on.
  * Each eye buffer is sent once: a BUFFER message, then the AHardwareBuffer
- * itself via AHardwareBuffer_sendHandleToUnixSocket. Each frame is one FRAME
- * message carrying, per view and per quad, a sync fd (SCM_RIGHTS) that
- * signals when the bridge's copy into that buffer has finished.
+ * itself via AHardwareBuffer_sendHandleToUnixSocket. FRAME carries a sync
+ * fd (SCM_RIGHTS) per GPU image. Uploaded buffers are ready when sent.
+ * READY_FRAME carries no fds, even for a synchronous GPU relay.
  *
- * Shared with tools/wxr_bridge; both sides must agree on WXR_DIRECT_VERSION.
+ * Shared with tools/wxr_bridge. The receiver also accepts version 2's
+ * original GPU-only BUFFER and FRAME packets.
  */
 
 #ifndef WXR_DIRECT_H
@@ -36,7 +37,10 @@
 #include <stdint.h>
 
 #define WXR_DIRECT_SOCKET  "winlatorxr.direct"   /* abstract namespace */
-#define WXR_DIRECT_VERSION 2
+#define WXR_DIRECT_VERSION 3
+#define WXR_DIRECT_MAX_SLOTS 64
+#define WXR_DIRECT_MAX_LAYERS 2
+#define WXR_DIRECT_MAX_DIMENSION 16384  /* D3D11 2D texture limit */
 #define WXR_DIRECT_MAX_VIEWS 2
 #define WXR_DIRECT_MAX_QUADS 4
 #define WXR_DIRECT_MAX_FDS (WXR_DIRECT_MAX_VIEWS + WXR_DIRECT_MAX_QUADS)
@@ -45,6 +49,10 @@ enum wxr_direct_type {
     WXR_DIRECT_HELLO  = 1,
     WXR_DIRECT_BUFFER = 2,
     WXR_DIRECT_FRAME  = 3,
+    WXR_DIRECT_UPLOAD_BUFFER = 4,  /* same payload as BUFFER, written by the CPU */
+    WXR_DIRECT_READY_FRAME   = 5,  /* same payload as FRAME */
+    WXR_DIRECT_ACQUIRE       = 6,  /* return one byte when a layer can be overwritten */
+    WXR_DIRECT_RELEASE       = 7,  /* retire all layers of a slot */
 };
 
 struct wxr_direct_header {
@@ -63,6 +71,11 @@ struct wxr_direct_buffer {
     struct wxr_direct_header header;
     uint32_t slot, layer;       /* the bridge's names for this buffer */
     uint32_t width, height;     /* RGBA8, sRGB-encoded when the game rendered sRGB */
+};
+
+struct wxr_direct_access {
+    struct wxr_direct_header header;
+    uint32_t slot, layer;
 };
 
 struct wxr_direct_view {
@@ -85,7 +98,7 @@ struct wxr_direct_quad {
     uint32_t padding;
 };
 
-/* The sync fds come in view order, then quad order. */
+/* GPU sync fds come in view order, then quad order, skipping uploads. */
 struct wxr_direct_frame {
     struct wxr_direct_header header;
     uint64_t frame;

@@ -43,6 +43,7 @@ import com.winlator.xr.api.XrFramesync;
 import com.winlator.xr.ui.XrContentDialog;
 import com.winlator.xr.ui.XrFpsOverlay;
 import com.winlator.xr.ui.XrKeyboard;
+import com.winlator.xr.ui.XrStartupDialog;
 import com.winlator.xr.utils.XrEnvironment;
 
 import javax.microedition.khronos.opengles.GL10;
@@ -72,7 +73,6 @@ public class XrRenderer extends GLRenderer {
     private boolean directActive = false;
     private boolean directFeed = false;
     private boolean receivingDirect;
-    private boolean firstDirectFrame = true;
     private final HashSet<Drawable> hiddenContents = new HashSet<>();
     private boolean screenBound = true;
     private boolean sbs = false;
@@ -191,6 +191,11 @@ public class XrRenderer extends GLRenderer {
         // After shutdown the session and its buffers are gone; the last frames draw flat until the process ends
         if (XrActivity.isEnabled(null) && !XrActivity.isShutDown()) {
             fullscreen = XrActivity.getVR();
+            // A game without a desktop window needs its first Direct layer
+            // to render before we can dismiss the noninteractive startup panel.
+            boolean startingDirect = receivingDirect && vrWindowOnTop &&
+                    XrContentDialog.getFrontInstance() instanceof XrStartupDialog status && status.isStarting();
+            XrActivity.getInstance().nativeSetUseVR(fullscreen || startingDirect);
             sbs = XrActivity.getSBS() && !taskManagerOnTop;
             sbsStretch = XrActivity.sbsStretch && !XrActivity.isVR;
             sbsTrim = sbs && XrActivity.sbsTrim ? XrActivity.SBS_TRIM_PERCENT / 100.0f : 0;
@@ -198,17 +203,20 @@ public class XrRenderer extends GLRenderer {
                     XrActivity.getImmersive() || XrActivity.getVR(),
                     sbs, sbsStretch, XrActivity.getAER(), XrActivity.getDistance());
             XrActivity.getInstance().checkRuntimeExit();
+            if (!xrFrameStarted) {
+                directActive = directFeed = receivingDirect = fullscreen = false;
+                // This surface renders only on request. Keep polling for
+                // SESSION_READY even if Wine has not drawn a window yet.
+                xServerView.postOnAnimation(xServerView::requestRender);
+                return;
+            }
             XrActivity.getInstance().updateFrame();
             // PC VR frames arriving directly replace the game window, so the screen swapchain
             // is only needed for what is drawn over them: the FPS panel and XR dialogs
             // Native only shows them in VR mode, so another window on top (the task manager) is drawn instead
-            int directState = xrFrameStarted ? XrActivity.getInstance().nativeGetDirectState() : XrActivity.DIRECT_NONE;
+            int directState = XrActivity.getInstance().nativeGetDirectState();
             directFeed = directState == XrActivity.DIRECT_ACTIVE;
             receivingDirect = XrActivity.isVR && directState != XrActivity.DIRECT_NONE;
-            if (receivingDirect && firstDirectFrame) {
-                firstDirectFrame = false;
-                XrActivity.getInstance().onGameFrameReady();
-            }
             directActive = directFeed && fullscreen;
             screenBound = !directActive || XrActivity.showFPS || !XrContentDialog.getInstances().isEmpty();
             if (!screenBound) {
@@ -222,7 +230,7 @@ public class XrRenderer extends GLRenderer {
             fullscreen = false;
             // Left set from the last frame before shutdown, postFrame would keep ending frames on a
             // destroyed session until the unreset layer count overflowed the stack and killed the app
-            xrFrameReady = xrFrameStarted = receivingDirect = false;
+            xrFrameReady = xrFrameStarted = directActive = directFeed = receivingDirect = false;
         }
     }
 
@@ -248,7 +256,7 @@ public class XrRenderer extends GLRenderer {
                 if (overlay) GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA);
             }
             xrFrameReady = false;
-            XrActivity.getInstance().endFrame();
+            XrActivity.getInstance().endFrame(directActive);
             xServerView.requestRender();
         }
     }
@@ -284,29 +292,26 @@ public class XrRenderer extends GLRenderer {
     @Override
     protected void postWindows() {
         super.postWindows();
+        taskManagerOnTop = false;
         if (!renderableWindows.isEmpty()) {
             timestampHadWindow = System.currentTimeMillis();
-            if (!renderableWindows.isEmpty()) {
-                // Skip 1x1 helper windows mapped over the game (Aperture Hand Lab), they are not what is on screen
-                int top = renderableWindows.size() - 1;
-                while (top > 0 && renderableWindows.get(top).content.width <= 1 && renderableWindows.get(top).content.height <= 1) top--;
-                RenderableWindow window = renderableWindows.get(top);
-                vrWindowOnTop = (window.rootX == 0 && window.rootY == 0) ||
-                        (receivingDirect && window.content.width <= 1 && window.content.height <= 1);
-                // This is the window renderWindows draws, so its redraws are the frame rate
-                // the user is watching - not those of a launcher still ticking away behind it.
-                fpsOverlay.setTrackedContent(window.content);
-                // SBS only pauses while the task manager is in front; clicking back into the game leaves it open behind
-                boolean onTop = false;
-                for (int id : taskManagerWindows) {
-                    Window taskManager = xServer.windowManager.getWindow(id);
-                    if (taskManager != null && taskManager.getContent() == window.content) onTop = true;
+            // Ignore 1x1 helper windows mapped over the game.
+            int top = renderableWindows.size() - 1;
+            while (top > 0 && renderableWindows.get(top).content.width <= 1 && renderableWindows.get(top).content.height <= 1) top--;
+            RenderableWindow window = renderableWindows.get(top);
+            fpsOverlay.setTrackedContent(window.content);
+            for (int id : taskManagerWindows) {
+                Window taskManager = xServer.windowManager.getWindow(id);
+                if (taskManager != null && taskManager.getContent() == window.content) {
+                    taskManagerOnTop = true;
+                    break;
                 }
-                taskManagerOnTop = onTop;
             }
+            // Only the SBS preview depends on filling the desktop. A Direct
+            // game's mirror may be positioned anywhere, even while loading.
+            vrWindowOnTop = !taskManagerOnTop && (receivingDirect || (window.rootX == 0 && window.rootY == 0));
         } else {
             // Direct OpenXR games do not have to create a desktop mirror.
-            taskManagerOnTop = false;
             vrWindowOnTop = receivingDirect;
             if (receivingDirect) timestampHadWindow = System.currentTimeMillis();
             XrActivity activity = XrActivity.getInstance();
